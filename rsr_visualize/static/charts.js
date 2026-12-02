@@ -1,4 +1,9 @@
-const plotMargin = {left: 44, right: 12, top: 10, bottom: 25};
+const plotMargin = {left: 48, right: 12, top: 23, bottom: 25};
+const signalStyles = {
+  position: {label: "状态位置", dashes: [[], [13, 3], [13, 3, 6, 3]]},
+  velocity: {label: "状态速度", dashes: [[6, 3], [6, 4, 2, 4], [6, 3, 2, 3, 2, 3]]},
+  command: {label: "指令位置", dashes: [[2, 3], [2, 5], [2, 3, 2, 6]]},
+};
 
 export function node(tag, className = "", content = "") {
   const element = document.createElement(tag);
@@ -52,38 +57,63 @@ function limits(lines) {
   return [Math.floor((min - padding) / step) * step, Math.ceil((max + padding) / step) * step, step];
 }
 
+function axisFor(lines, fallback) {
+  return {range: limits(lines), label: lines[0].unit || fallback};
+}
+
+function scaleY(axis, top, height) {
+  const [min, max] = axis.range;
+  return value => top + height * (max - value) / (max - min);
+}
+
+function drawAxis(ctx, axis, y, left, end, top, rightSide = false) {
+  const [min, max, step] = axis.range;
+  ctx.fillStyle = "#64758e";
+  ctx.textBaseline = "top";
+  ctx.textAlign = rightSide ? "right" : "left";
+  ctx.fillText(axis.label, rightSide ? end : left, 3, end - left);
+  ctx.textBaseline = "middle";
+  ctx.textAlign = rightSide ? "left" : "right";
+  ctx.strokeStyle = rightSide ? "#dce4f1" : "#edf1f7";
+  for (let tick = 0; tick <= Math.round((max - min) / step); tick++) {
+    const value = min + tick * step;
+    const position = y(value);
+    ctx.beginPath();
+    ctx.moveTo(rightSide ? end : left, position);
+    ctx.lineTo(end + (rightSide ? 4 : 0), position);
+    ctx.stroke();
+    ctx.fillText(pretty(Math.abs(value) < step * 1e-6 ? 0 : value), rightSide ? end + 7 : left - 7, position);
+  }
+  if (rightSide) {
+    ctx.beginPath();
+    ctx.moveTo(end, top);
+    ctx.lineTo(end, y(min));
+    ctx.stroke();
+  }
+}
+
 function draw(view, span) {
-  const {plot, canvas, lines, range, stepped} = view;
+  const {plot, canvas, lines, primary, secondary, margin} = view;
   const width = plot.clientWidth;
   const height = plot.clientHeight;
-  if (width < 60 || height < 50) return;
+  const {left, right, top, bottom} = margin;
+  if (width <= left + right || height <= top + bottom) return;
   const pixelRatio = window.devicePixelRatio || 1;
   canvas.width = Math.round(width * pixelRatio);
   canvas.height = Math.round(height * pixelRatio);
   const ctx = canvas.getContext("2d");
   ctx.scale(pixelRatio, pixelRatio);
-  const {left, right, top, bottom} = plotMargin;
   const plotWidth = width - left - right;
   const plotHeight = height - top - bottom;
   const axisY = top + plotHeight;
-  const [min, max, step] = range;
+  const end = left + plotWidth;
   const x = time => left + plotWidth * time / span;
-  const y = value => top + plotHeight * (max - value) / (max - min);
+  const primaryY = scaleY(primary, top, plotHeight);
+  const secondaryY = secondary && scaleY(secondary, top, plotHeight);
   ctx.font = '10px "IBM Plex Mono", Consolas, monospace';
   ctx.lineWidth = 1;
-  ctx.textBaseline = "middle";
-  ctx.textAlign = "right";
-  for (let tick = 0; tick <= Math.round((max - min) / step); tick++) {
-    const value = min + tick * step;
-    const position = y(value);
-    ctx.strokeStyle = "#edf1f7";
-    ctx.beginPath();
-    ctx.moveTo(left, position);
-    ctx.lineTo(left + plotWidth, position);
-    ctx.stroke();
-    ctx.fillStyle = "#64758e";
-    ctx.fillText(pretty(Math.abs(value) < step * 1e-6 ? 0 : value), left - 7, position);
-  }
+  drawAxis(ctx, primary, primaryY, left, end, top);
+  if (secondary) drawAxis(ctx, secondary, secondaryY, left, end, top, true);
   const timeStep = interval(span, Math.max(3, Math.floor(plotWidth / 53)));
   ctx.textBaseline = "top";
   ctx.textAlign = "center";
@@ -104,7 +134,7 @@ function draw(view, span) {
   ctx.beginPath();
   ctx.moveTo(left, top);
   ctx.lineTo(left, axisY);
-  ctx.lineTo(left + plotWidth, axisY);
+  ctx.lineTo(end, axisY);
   ctx.stroke();
 
   ctx.save();
@@ -113,10 +143,12 @@ function draw(view, span) {
   ctx.clip();
   ctx.lineJoin = "round";
   for (const line of lines) {
+    const y = line.signal === "velocity" && secondaryY ? secondaryY : primaryY;
+    const {dashes} = signalStyles[line.signal];
     ctx.strokeStyle = line.color;
     ctx.fillStyle = line.color;
     ctx.lineWidth = 1.65;
-    ctx.setLineDash(line.dash);
+    ctx.setLineDash(dashes[line.strokeVariant % dashes.length]);
     ctx.beginPath();
     let prior = null;
     const singlePoints = [];
@@ -132,7 +164,7 @@ function draw(view, span) {
         ctx.moveTo(px, py);
         if (line.values[index + 1] == null) singlePoints.push([px, py]);
       } else {
-        if (stepped) ctx.lineTo(px, y(prior));
+        if (line.signal === "command") ctx.lineTo(px, y(prior));
         ctx.lineTo(px, py);
       }
       prior = value;
@@ -164,45 +196,54 @@ export class Charts {
     });
   }
 
-  render(episodes, signal, decorate, message) {
+  render(episodes, signals, decorate, message) {
     this.resize.disconnect();
     this.views = [];
     this.hover = null;
     this.container.replaceChildren();
-    if (message) {
-      this.container.append(node("div", "empty chart-empty", message));
+    if (message || !signals.size) {
+      this.container.append(node("div", "empty chart-empty", message || "勾选上方信号以显示关节轨迹。"));
       return;
     }
     this.span = Math.max(...episodes.map(episode => episode.duration), .001);
     const groups = new Map();
     for (const episode of episodes) {
+      const appearance = decorate(episode);
       for (const series of episode.series) {
-        if (series.signal !== signal) continue;
-        const key = JSON.stringify([series.group, series.joint, series.unit]);
+        if (!signals.has(series.signal)) continue;
+        const baseUnit = series.signal === "velocity" && series.unit.endsWith("/s")
+          ? series.unit.slice(0, -2) : series.unit;
+        const key = JSON.stringify([series.group, series.joint, baseUnit]);
         if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push({...series, times: episode.times, ...decorate(episode)});
+        groups.get(key).push({...series, times: episode.times, ...appearance});
       }
     }
     if (!groups.size) {
-      this.container.append(node("div", "empty chart-empty", "已选 Episode 中没有这个信号。"));
+      this.container.append(node("div", "empty chart-empty", "已选 Episode 中没有勾选的信号。"));
       return;
     }
     for (const lines of groups.values()) {
-      const {group, joint, unit} = lines[0];
+      const {group, joint} = lines[0];
+      const positions = lines.filter(line => line.signal !== "velocity");
+      const velocities = lines.filter(line => line.signal === "velocity");
+      const primary = positions.length ? axisFor(positions, "位置") : axisFor(velocities, "速度");
+      const secondary = positions.length && velocities.length ? axisFor(velocities, "速度") : null;
+      const margin = secondary ? {...plotMargin, right: plotMargin.left} : plotMargin;
       const card = node("article", "chart");
       const title = node("div", "chart-title");
-      title.append(node("h3", "", joint), node("small", "", unit ? `${group} · ${unit}` : group));
+      title.append(node("h3", "", joint), node("small", "", group));
       const plot = node("div", "plot");
       const canvas = node("canvas");
       canvas.setAttribute("role", "img");
-      canvas.setAttribute("aria-label", `${group} ${joint} 轨迹，${lines.length} 条曲线`);
+      const axes = secondary ? `左轴 ${primary.label}，右轴 ${secondary.label}` : `纵轴 ${primary.label}`;
+      canvas.setAttribute("aria-label", `${group} ${joint} 轨迹，${lines.length} 条曲线，${axes}`);
       const marker = node("div", "marker");
       const tooltip = node("div", "tooltip");
       tooltip.hidden = true;
       plot.append(canvas, marker, tooltip);
       card.append(title, plot);
       this.container.append(card);
-      const view = {plot, canvas, marker, tooltip, lines, range: limits(lines), stepped: signal === "command"};
+      const view = {plot, canvas, marker, tooltip, lines, primary, secondary, margin};
       this.views.push(view);
       this.resize.observe(plot);
       this.bindPointer(view);
@@ -246,12 +287,14 @@ export class Charts {
   }
 
   pointerTime(view, event, dragging = false) {
-    const {left, right, top, bottom} = plotMargin;
+    const {left, right, top, bottom} = view.margin;
     const box = view.plot.getBoundingClientRect();
+    const width = box.width - left - right;
+    if (width <= 0) return null;
     const x = event.clientX - box.left;
     const y = event.clientY - box.top;
     if (!dragging && (x < left || x > box.width - right || y < top || y > box.height - bottom)) return null;
-    const fraction = (x - left) / (box.width - left - right);
+    const fraction = (x - left) / width;
     return Math.min(1, Math.max(0, fraction)) * this.span;
   }
 
@@ -269,12 +312,14 @@ export class Charts {
     tooltip.replaceChildren(node("div", "tooltip-time", `${time.toFixed(3)} s`));
     for (const line of lines) {
       const row = node("div", "tooltip-row");
-      const mark = node("i", "series-dot");
+      const mark = node("i", `signal-stroke ${line.signal}`);
       mark.style.setProperty("--series-color", line.color);
       const value = time > line.times.at(-1) ? null : line.values[
-        view.stepped ? frameAt(line.times, time) : closestFrame(line.times, time)
+        line.signal === "command" ? frameAt(line.times, time) : closestFrame(line.times, time)
       ];
-      row.append(mark, node("span", "", line.label), node("strong", "", value === null ? "—" : pretty(value)));
+      const reading = value === null ? "—" : pretty(value);
+      row.append(mark, node("span", "tooltip-episode", line.label), node("span", "", signalStyles[line.signal].label),
+        node("strong", "", value !== null && line.unit ? `${reading} ${line.unit}` : reading));
       tooltip.append(row);
     }
     const x = event.clientX - plot.getBoundingClientRect().left;
@@ -288,13 +333,14 @@ export class Charts {
   }
 
   moveMarkers() {
-    const {left, right} = plotMargin;
     const time = this.hover ?? this.time;
     for (const view of this.views) {
-      view.marker.hidden = time === null || time > this.span;
+      const {left, right} = view.margin;
+      const width = view.plot.clientWidth - left - right;
+      view.marker.hidden = time === null || time > this.span || width <= 0;
       view.marker.classList.toggle("hover", this.hover !== null);
       if (!view.marker.hidden) {
-        view.marker.style.left = `${left + (view.plot.clientWidth - left - right) * time / this.span}px`;
+        view.marker.style.left = `${left + width * time / this.span}px`;
       }
     }
   }

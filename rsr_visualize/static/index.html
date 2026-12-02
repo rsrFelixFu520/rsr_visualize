@@ -91,10 +91,10 @@
       <section aria-labelledby="joint-title" class="section trajectory">
         <div class="section-heading chart-heading">
           <h2 id="joint-title" data-icon="activity">关节轨迹</h2>
-          <div class="signals" role="group" aria-label="轨迹信号">
-            <button type="button" data-signal="position" aria-pressed="true">状态位置</button>
-            <button type="button" data-signal="velocity" aria-pressed="false">状态速度</button>
-            <button type="button" data-signal="command" aria-pressed="false">指令位置</button>
+          <div class="signals" role="group" aria-label="显示的轨迹信号">
+            <label><input type="checkbox" value="position" checked><i class="signal-stroke position" aria-hidden="true"></i>状态位置</label>
+            <label><input type="checkbox" value="velocity" checked><i class="signal-stroke velocity" aria-hidden="true"></i>状态速度</label>
+            <label><input type="checkbox" value="command" checked><i class="signal-stroke command" aria-hidden="true"></i>指令位置</label>
           </div>
         </div>
         <div class="comparison">

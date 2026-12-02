@@ -27,7 +27,6 @@ for (const element of document.querySelectorAll("[data-icon]")) element.prepend(
 
 const palette = ["#2d5ae9", "#009572", "#e0543c", "#8b54cc", "#bd7900", "#287eab",
   "#bc427f", "#57731a", "#79654a", "#6167ae"];
-const strokes = [[], [6, 3], [2, 3]];
 
 const state = {
   sources: [],
@@ -35,7 +34,6 @@ const state = {
   colorOrder: new Map(),
   selected: new Set(),
   active: null,
-  signal: "position",
 };
 const catalog = $("#catalog");
 const search = $("#search");
@@ -57,6 +55,8 @@ const parentDirectory = $("#parent-directory");
 const recentDirectory = $("#recent-directory");
 const defaultDirectory = $("#default-directory");
 const openDirectory = $("#open-directory");
+const signalInputs = Array.from(document.querySelectorAll(".signals input"));
+const signalStorageKey = "rsr-visualize/visible-signals";
 const charts = new Charts($("#charts"), (time, dragging) => {
   if (dragging || playback.mode === "paused") seekAtTime(time);
 });
@@ -99,7 +99,7 @@ function decorate(episode) {
   const source = multiSource ? state.sources.find(item => item.id === episode.source)?.name : "";
   return {
     color: palette[order % palette.length],
-    dash: strokes[Math.floor(order / palette.length) % strokes.length],
+    strokeVariant: Math.floor(order / palette.length),
     label: source ? `${source} / ${episode.label}` : episode.label,
   };
 }
@@ -218,14 +218,18 @@ async function drawComparison() {
   }
   if (!selected.length) {
     legend.textContent = "未选择 Episode";
-    charts.render([], state.signal, decorate, "在左侧勾选 Episode 以叠加关节轨迹。");
+    charts.render([], visibleSignals(), decorate, "在左侧勾选 Episode 以叠加关节轨迹。");
     return;
   }
   const results = await Promise.allSettled(selected.map(episode => episodeData(episode.id)));
   if (sequence !== chartsSequence) return;
   const episodes = results.filter(result => result.status === "fulfilled").map(result => result.value);
   if (episodes.length !== selected.length) report("部分已选 Episode 读取失败，请刷新数据后重试。");
-  charts.render(episodes, state.signal, decorate, episodes.length ? "" : "已选 Episode 暂时无法读取。");
+  charts.render(episodes, visibleSignals(), decorate, episodes.length ? "" : "已选 Episode 暂时无法读取。");
+}
+
+function visibleSignals() {
+  return new Set(signalInputs.filter(input => input.checked).map(input => input.value));
 }
 
 function renderPlayButton() {
@@ -604,7 +608,7 @@ async function applyCatalog(result, keepSelection) {
   if (!keepSelection) {
     search.value = "";
     playback.time = 0;
-    charts.render([], state.signal, decorate, "正在读取关节轨迹…");
+    charts.render([], visibleSignals(), decorate, "正在读取关节轨迹…");
   }
   await Promise.all([showEpisode(selectedActive()), drawComparison()]);
 }
@@ -661,11 +665,20 @@ $("#step-forward").addEventListener("click", () => seekTo(playback.index + 1));
 speed.addEventListener("change", () => {
   for (const {video} of playback.items) video.playbackRate = Number(speed.value);
 });
-for (const button of document.querySelectorAll("[data-signal]")) {
-  button.addEventListener("click", () => {
-    state.signal = button.dataset.signal;
-    for (const item of document.querySelectorAll("[data-signal]")) {
-      item.setAttribute("aria-pressed", String(item === button));
+try {
+  const stored = JSON.parse(localStorage.getItem(signalStorageKey));
+  if (Array.isArray(stored)) {
+    for (const input of signalInputs) input.checked = stored.includes(input.value);
+  }
+} catch {
+  // Keep the defaults when browser storage is unavailable.
+}
+for (const input of signalInputs) {
+  input.addEventListener("change", () => {
+    try {
+      localStorage.setItem(signalStorageKey, JSON.stringify([...visibleSignals()]));
+    } catch {
+      // The current page can still toggle signals.
     }
     void drawComparison();
   });

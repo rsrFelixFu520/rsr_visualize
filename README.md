@@ -9,8 +9,8 @@ Linux x86_64 便携包内置 Python 运行时和网页资源。目标机器需�
 解压后从完整目录启动。
 
 ```bash
-tar -xzf rsr-visualize-0.1.0-linux-x86_64.tar.gz
-cd rsr-visualize-0.1.0-linux-x86_64
+tar -xzf rsr-visualize-0.2.0-linux-x86_64.tar.gz
+cd rsr-visualize-0.2.0-linux-x86_64
 ./rsr-visualize
 ```
 
@@ -20,7 +20,7 @@ cd rsr-visualize-0.1.0-linux-x86_64
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install --no-index ./rsr_visualize-0.1.0-py3-none-any.whl
+.venv/bin/pip install --no-index ./rsr_visualize-0.2.0-py3-none-any.whl
 .venv/bin/rsr-visualize
 ```
 
@@ -56,7 +56,7 @@ sha256sum -c SHA256SUMS
 
 1. 左侧复选框决定哪些 episode 参与关节轨迹叠加。点击图例上的 × 可移除对应曲线。页面初次打开时预选最多三条，并显示第一条的相机画面。
 2. 在「相机回放」右侧的 Episode 下拉框里切换已勾选的 episode，每次显示一组相机。也可以在左侧点击 episode 名称，直接勾选并切换过去。切换时沿用相同的相对时间，新 episode 较短时显示其最后一帧。取消勾选当前回放的 episode 后，会切到仍勾选的第一条。
-3. 每个关节和夹爪各有一张图，可切换状态位置、状态速度和指令位置。横轴以每个 episode 的首帧为 0 秒。按住并横向拖动图中游标，当前相机画面会逐帧跟随到最近的采样时间。暂停时也可以直接移动光标定位。播放中拖动会暂停回放。
+3. 每个关节和夹爪的图默认叠加状态位置、状态速度和指令位置。位置和速度同时显示时，左轴为位置，右轴为速度。用「关节轨迹」右侧的复选框独立显示或隐藏任一类曲线，浏览器会记住选择。横轴以每个 episode 的首帧为 0 秒。按住并横向拖动图中游标，当前相机画面会逐帧跟随到最近的采样时间。暂停时也可以直接移动光标定位。播放中拖动会暂停回放。
 4. 点击播放，或使用进度条和上一帧、下一帧按钮。页面焦点在控件外时，也可用空格播放或暂停、左右方向键逐帧。暂停和拖动时显示原始 JPEG，播放时使用自动生成的 MP4。变速对所有相机同时生效。
 5. 批次采集中可以点击「刷新数据」重新扫描。没有发布 `data.json` 的候选样本显示「待发布」，无效清单显示「读取失败」，鼠标悬停可查看原因。
 
@@ -71,7 +71,7 @@ python3 -m rsr_visualize \
   --source "单条对照=/path/to/episode/data/data.json"
 ```
 
-左栏按数据源分组。勾选不同组的 episode，即可叠加。系统按臂组、关节名和单位匹配曲线。单位与关节定义一致的数据可直接对照，单位不同的通道分图展示。
+左栏按数据源分组。勾选不同组的 episode，即可叠加。系统按臂组、关节名和位置单位匹配曲线，对应的速度单位使用单独的纵轴。位置单位不同的通道分图展示。
 
 数据源可以是包含 episode 子目录的批次根目录、单条 episode 目录、内部的 `data/` 目录，或单个 `data.json`。当前批次采用以下布局。
 

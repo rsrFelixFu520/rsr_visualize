@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build and verify release assets
+        run: |
+          version=$(python3 -c 'from rsr_visualize import __version__; print(__version__)')
+          test "$GITHUB_REF_NAME" = "v$version"
+          docker build --platform linux/amd64 -f scripts/release.Dockerfile --output type=local,dest=dist .
+          cd dist
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Publish on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-from-tag \
+            dist/*.tar.gz dist/*.whl dist/SHA256SUMS
