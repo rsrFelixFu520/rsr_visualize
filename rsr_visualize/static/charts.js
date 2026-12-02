@@ -1,8 +1,8 @@
 const plotMargin = {left: 48, right: 12, top: 23, bottom: 25};
 const signalStyles = {
-  position: {label: "状态位置", dashes: [[], [13, 3], [13, 3, 6, 3]]},
-  velocity: {label: "状态速度", dashes: [[6, 3], [6, 4, 2, 4], [6, 3, 2, 3, 2, 3]]},
-  command: {label: "指令位置", dashes: [[2, 3], [2, 5], [2, 3, 2, 6]]},
+  position: {label: "状态位置", dash: []},
+  velocity: {label: "状态速度", dash: [6, 3]},
+  command: {label: "指令位置", dash: [2, 3]},
 };
 
 export function node(tag, className = "", content = "") {
@@ -144,11 +144,11 @@ function draw(view, span) {
   ctx.lineJoin = "round";
   for (const line of lines) {
     const y = line.signal === "velocity" && secondaryY ? secondaryY : primaryY;
-    const {dashes} = signalStyles[line.signal];
+    const {dash} = signalStyles[line.signal];
     ctx.strokeStyle = line.color;
     ctx.fillStyle = line.color;
     ctx.lineWidth = 1.65;
-    ctx.setLineDash(dashes[line.strokeVariant % dashes.length]);
+    ctx.setLineDash(dash);
     ctx.beginPath();
     let prior = null;
     const singlePoints = [];

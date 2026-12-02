@@ -31,8 +31,7 @@ const palette = ["#2d5ae9", "#009572", "#e0543c", "#8b54cc", "#bd7900", "#287eab
 const state = {
   sources: [],
   episodes: [],
-  colorOrder: new Map(),
-  selected: new Set(),
+  selected: new Map(),
   active: null,
 };
 const catalog = $("#catalog");
@@ -94,12 +93,12 @@ function seconds(value) {
 }
 
 function decorate(episode) {
-  const order = state.colorOrder.get(episode.id) ?? 0;
+  const slot = state.selected.get(episode.id) ?? 0;
+  const hue = ((slot - palette.length) * 137.508) % 360;
   const multiSource = state.sources.length > 1;
   const source = multiSource ? state.sources.find(item => item.id === episode.source)?.name : "";
   return {
-    color: palette[order % palette.length],
-    strokeVariant: Math.floor(order / palette.length),
+    color: palette[slot] ?? `hsl(${hue} 70% 40%)`,
     label: source ? `${source} / ${episode.label}` : episode.label,
   };
 }
@@ -173,7 +172,7 @@ function renderCatalog() {
   if (focus) catalog.querySelector(`[data-episode-control="${focus}"]`)?.focus({preventScroll: true});
   const ready = state.episodes.filter(episode => episode.status === "ready").length;
   $("#sidebar-summary").replaceChildren(icon("database"), node("span", "",
-    `${ready} / ${state.episodes.length} 条可用 · ${state.selected.size} 条已选`));
+    `${ready} / ${state.episodes.length} 条可用 · 已叠加 ${state.selected.size} 条`));
 }
 
 function selectedEpisodes() {
@@ -189,10 +188,17 @@ function renderSelection() {
   episodePicker.disabled = !selected.length;
 }
 
-function setComparison(id, enabled, activate = false) {
-  if (enabled) state.selected.add(id);
-  else state.selected.delete(id);
-  const active = activate ? id : selectedActive();
+function setComparison(id, enabled, replaceActive = false) {
+  if (enabled) {
+    if (replaceActive) state.selected.delete(state.active);
+    const used = new Set(state.selected.values());
+    let slot = 0;
+    while (used.has(slot)) slot++;
+    state.selected.set(id, slot);
+  } else {
+    state.selected.delete(id);
+  }
+  const active = replaceActive ? id : selectedActive();
   if (active !== state.active) void showEpisode(active);
   else renderSelection();
   void drawComparison();
@@ -243,11 +249,13 @@ function renderPlayButton() {
 function showFrame() {
   const {data, items, index} = playback;
   if (!data) return;
-  for (const {image, camera} of items) image.src = `${camera.frameUrl}?index=${index}`;
+  for (const {image, video, camera} of items) {
+    if (video.hidden) image.src = `${camera.frameUrl}?index=${index}`;
+  }
 }
 
 function renderPosition() {
-  const {data, index, mode} = playback;
+  const {data, index} = playback;
   if (!data) return;
   seek.value = index;
   seek.style.setProperty("--progress", `${100 * index / Math.max(1, data.times.length - 1)}%`);
@@ -256,7 +264,7 @@ function renderPosition() {
   $("#frame-readout").title = `记录 idx = ${data.indices[index]} · ${data.clock}`;
   $("#step-back").disabled = index === 0;
   $("#step-forward").disabled = index >= data.times.length - 1;
-  if (mode === "paused") showFrame();
+  showFrame();
   charts.setTime(data.times[index]);
 }
 
@@ -265,12 +273,12 @@ function pause(showCurrent = true) {
   const previousMode = playback.mode;
   playback.mode = "paused";
   cancelAnimationFrame(playback.raf);
-  if (showCurrent && previousMode !== "paused") showFrame();
   for (const {video, message} of playback.items) {
     video.pause();
     video.hidden = true;
     if (message.dataset.kind === "loading") message.hidden = true;
   }
+  if (showCurrent && previousMode !== "paused") showFrame();
   renderPlayButton();
 }
 
@@ -594,16 +602,18 @@ async function switchDirectory(path) {
 }
 
 async function applyCatalog(result, keepSelection) {
-  const hadReadyEpisodes = state.colorOrder.size > 0;
+  const hadReadyEpisodes = state.episodes.some(episode => episode.status === "ready");
   requests = new Map();
   state.sources = result.sources;
   state.episodes = result.episodes;
   const ready = state.episodes.filter(episode => episode.status === "ready");
-  state.colorOrder = new Map(ready.map((episode, index) => [episode.id, index]));
   if (keepSelection && hadReadyEpisodes) {
-    state.selected = new Set(ready.filter(episode => state.selected.has(episode.id)).map(episode => episode.id));
+    const readyIds = new Set(ready.map(episode => episode.id));
+    for (const id of state.selected.keys()) {
+      if (!readyIds.has(id)) state.selected.delete(id);
+    }
   } else {
-    state.selected = new Set(ready.slice(0, 3).map(episode => episode.id));
+    state.selected = new Map(ready.slice(0, 1).map(episode => [episode.id, 0]));
   }
   if (!keepSelection) {
     search.value = "";

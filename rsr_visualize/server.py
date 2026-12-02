@@ -288,8 +288,12 @@ def checkout_source():
     project = Path(__file__).resolve().parents[1]
     if getattr(sys, "frozen", False) or not (project / "pyproject.toml").is_file():
         return []
-    path = project.parent / "rsr_piperx/outputs/batch_grasp_bottle_product/alsp_num10"
-    return [str(path)] if path.is_dir() else []
+    outputs = project.parent / "rsr_piperx/outputs"
+    for relative in ("batch_grasp_bottle_product_v004/alsp_num200", "batch_grasp_bottle_product/alsp_num10"):
+        path = outputs / relative
+        if path.is_dir():
+            return [str(path)]
+    return []
 
 
 def main():
