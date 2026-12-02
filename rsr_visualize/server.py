@@ -11,18 +11,16 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
+from . import __version__
 from .datasets import ADAPTERS, Source, read_catalog
 from .video import VideoCache
 
 
 STATIC = Path(__file__).with_name("static")
-DEFAULT_SOURCE = (
-    Path(__file__).resolve().parents[2]
-    / "rsr_piperx/outputs/batch_grasp_bottle_product/alsp_num10"
-)
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -33,8 +31,9 @@ ASSETS = {
 
 
 class Library:
-    def __init__(self, sources, cache):
+    def __init__(self, sources, cache, format_name="custom01"):
         self.sources = sources
+        self.format = format_name
         self.videos = VideoCache(cache)
         self.lock = Lock()
         self.configured = {source: read_catalog([source]) for source in sources}
@@ -55,7 +54,7 @@ class Library:
 
     def open_directory(self, path):
         source = next((source for source in self.sources if source.path == path), None)
-        source = source or Source(path.name or str(path), path, self.sources[0].format)
+        source = source or Source(path.name or str(path), path, self.format)
         snapshot = read_catalog([source])
         if not snapshot[1]:
             raise ValueError(snapshot[0][0].get("error", "目录没有可识别的 episode"))
@@ -285,10 +284,19 @@ def parse_source(value, format_name):
     return Source(name.strip() or path.name or str(path), path, format_name)
 
 
+def checkout_source():
+    project = Path(__file__).resolve().parents[1]
+    if getattr(sys, "frozen", False) or not (project / "pyproject.toml").is_file():
+        return []
+    path = project.parent / "rsr_piperx/outputs/batch_grasp_bottle_product/alsp_num10"
+    return [str(path)] if path.is_dir() else []
+
+
 def main():
-    parser = argparse.ArgumentParser(description="RSR 本地具身数据可视化")
+    parser = argparse.ArgumentParser(prog="rsr-visualize", description="RSR 本地具身数据可视化")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--source", action="append", metavar="[NAME=]PATH",
-                        help="数据文件或目录，可重复指定。缺省使用相邻 rsr_piperx 项目的 alsp_num10")
+                        help="数据文件或目录，可重复指定。也可启动后在页面中打开目录")
     parser.add_argument("--format", choices=ADAPTERS, default="custom01", help="源数据格式")
     parser.add_argument("--port", type=int, default=8765, help="HTTP 端口，默认 8765")
     cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
@@ -298,9 +306,9 @@ def main():
     if not shutil.which("ffmpeg"):
         parser.exit(2, "缺少 FFmpeg，请按 README 安装包含 libx264 的 FFmpeg。\n")
     sources = list(dict.fromkeys(
-        parse_source(value, options.format) for value in options.source or [str(DEFAULT_SOURCE)]
+        parse_source(value, options.format) for value in options.source or checkout_source()
     ))
-    library = Library(sources, options.cache_dir.expanduser().resolve())
+    library = Library(sources, options.cache_dir.expanduser().resolve(), options.format)
     handler = partial(Handler, library=library)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", options.port), handler)

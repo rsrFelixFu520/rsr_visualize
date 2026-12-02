@@ -2,32 +2,53 @@
 
 RSR Visualize 是具身仿真采集数据的本地浏览器。当前可读取 `rsr_piperx` 导出的 `custom01`，将多相机回放和逐关节轨迹放在同一页面。勾选多个 episode 后，每个关节的图上都会叠加对应曲线。
 
-## 环境与启动
+## 安装发布版
 
-- Python 3.10 或更新版本，仅使用标准库。
-- FFmpeg，需包含 `libx264`，用于把相机 JPEG 帧转换为浏览器可播放的 H.264 MP4。
-- 支持 H.264 的现代浏览器。首版使用 Linux 和 Chrome 验证。运行时只需本地数据与上述环境。
+Linux x86_64 便携包内置 Python 运行时和网页资源。目标机器需要含 `libx264` 的 FFmpeg，以及支持 H.264 的浏览器。Ubuntu 可通过 `sudo apt install ffmpeg` 安装 FFmpeg。采集数据作为独立目录提供。
 
-在 Ubuntu 上可用以下命令安装并检查依赖。
+解压后从完整目录启动。
 
 ```bash
-sudo apt install python3 ffmpeg
-ffmpeg -hide_banner -encoders | grep libx264
+tar -xzf rsr-visualize-0.1.0-linux-x86_64.tar.gz
+cd rsr-visualize-0.1.0-linux-x86_64
+./rsr-visualize
 ```
 
-在项目根目录运行以下命令启动。
+打开 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)，点左侧「切换目录」打开采集数据。也可用 `./rsr-visualize --source /path/to/dataset` 指定启动目录。归档内的 `_internal/` 随可执行文件一起使用。
+
+已有 Python 3.10 或更新版本的用户也可以在虚拟环境安装 wheel。该方式同样需要系统的 FFmpeg 和浏览器。Ubuntu 可安装 `python3-venv` 以创建虚拟环境。
 
 ```bash
+python3 -m venv .venv
+.venv/bin/pip install --no-index ./rsr_visualize-0.1.0-py3-none-any.whl
+.venv/bin/rsr-visualize
+```
+
+## 从源码运行
+
+在项目根目录用 Python 3.10 或更新版本启动，并准备与发布版相同的 FFmpeg 和浏览器环境。
+
+```bash
+ffmpeg -hide_banner -encoders | grep libx264
 python3 -m rsr_visualize
 ```
 
-浏览器访问 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)。默认数据源是相邻的 `rsr_piperx/outputs/batch_grasp_bottle_product/alsp_num10`。当前机器上的完整路径如下。
-
-```text
-/home/fufa/rsrFelixFu520/rsr_piperx/outputs/batch_grasp_bottle_product/alsp_num10
-```
+源码工作树旁若有 `rsr_piperx/outputs/batch_grasp_bottle_product/alsp_num10`，会自动打开该批次。也可以从界面选择其他目录。
 
 程序只监听回环地址。远程开发时可以通过 SSH 转发本地端口。端口冲突可用 `--port 8766`，结束终端中的服务可按 `Ctrl+C`。
+
+## 构建发布包
+
+使用启用了 BuildKit 的 Docker，在项目根目录运行。
+
+```bash
+docker build --platform linux/amd64 -f scripts/release.Dockerfile \
+  --output type=local,dest=dist .
+cd dist
+sha256sum -c SHA256SUMS
+```
+
+`dist/` 会生成 Linux x86_64 便携包、通用 Python wheel 和校验文件。便携包在 Debian 11 构建，面向使用 glibc 的 Linux x86_64 环境，可执行文件与网页资源打包在同一归档。软件版本由 `rsr_visualize/__init__.py` 维护，可用 `rsr-visualize --version` 查询。便携包附有随包运行库的许可证文件。
 
 ## 使用
 

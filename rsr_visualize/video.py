@@ -7,8 +7,21 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 from threading import Lock
+
+
+def ffmpeg_environment():
+    if not sys.platform.startswith("linux") or not getattr(sys, "frozen", False):
+        return None
+    environment = os.environ.copy()
+    original_library_path = environment.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original_library_path is None:
+        environment.pop("LD_LIBRARY_PATH", None)
+    else:
+        environment["LD_LIBRARY_PATH"] = original_library_path
+    return environment
 
 
 class VideoCache:
@@ -41,7 +54,8 @@ class VideoCache:
         ]
         try:
             with NamedTemporaryFile() as log:
-                with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=log) as encoder:
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=log,
+                                      env=ffmpeg_environment()) as encoder:
                     try:
                         last = math.ceil(end_time * fps - 1e-4)
                         for tick in range(last + 1):

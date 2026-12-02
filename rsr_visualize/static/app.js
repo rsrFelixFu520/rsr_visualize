@@ -168,7 +168,7 @@ function renderCatalog() {
     catalog.append(group);
   }
   if (!state.sources.length || (term && !visible)) {
-    catalog.append(node("p", "muted", term ? "未找到匹配的 Episode。" : "没有已注册的数据源。"));
+    catalog.append(node("p", "muted", term ? "未找到匹配的 Episode。" : "点「切换目录」打开数据。"));
   }
   if (focus) catalog.querySelector(`[data-episode-control="${focus}"]`)?.focus({preventScroll: true});
   const ready = state.episodes.filter(episode => episode.status === "ready").length;

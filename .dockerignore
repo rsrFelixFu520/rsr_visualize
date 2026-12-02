@@ -1,0 +1,9 @@
+*
+!README.md
+!pyproject.toml
+!rsr_visualize/
+!rsr_visualize/**
+rsr_visualize/**/__pycache__/
+!scripts/
+!scripts/release_entry.py
+!scripts/release.Dockerfile

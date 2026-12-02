@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsr-visualize"
+dynamic = ["version"]
+description = "Local viewer for embodied simulation data"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+rsr-visualize = "rsr_visualize.server:main"
+
+[tool.setuptools.packages.find]
+include = ["rsr_visualize"]
+
+[tool.setuptools.dynamic]
+version = {attr = "rsr_visualize.__version__"}
+
+[tool.setuptools.package-data]
+rsr_visualize = ["static/*.html", "static/*.css", "static/*.js", "static/*.svg"]
