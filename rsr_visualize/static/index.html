@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>RSR Visualize · 仿真数据浏览器</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="RSR Visualize 首页">
+      <img src="/favicon.svg" alt="" width="35" height="35">
+      <span>RSR Visualize</span>
+    </a>
+    <span class="top-divider"></span>
+    <span class="top-subtitle">仿真数据浏览器</span>
+    <div class="top-actions">
+      <span class="local-status"><i></i>本地数据</span>
+      <button id="refresh" type="button" class="button secondary" data-icon="refresh">刷新数据</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar" aria-label="数据集与 Episode">
+      <div class="sidebar-head">
+        <div class="section-label">数据浏览</div>
+        <div class="sidebar-title">
+          <h2>Episode</h2>
+          <button id="choose-directory" type="button" class="button secondary" data-icon="folder" disabled>切换目录</button>
+        </div>
+        <label class="search" data-icon="search">
+          <input id="search" type="search" placeholder="搜索 Episode" aria-label="搜索 Episode 或数据集" autocomplete="off">
+        </label>
+      </div>
+      <div id="catalog" class="catalog">
+        <p class="muted">正在读取数据集…</p>
+      </div>
+      <div class="sidebar-foot" id="sidebar-summary"></div>
+    </aside>
+
+    <main>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <div class="page-header">
+        <div>
+          <h1>轨迹对比</h1>
+          <p id="task">选择 Episode 查看相机画面和关节轨迹。</p>
+        </div>
+        <div id="dataset-meta" class="dataset-meta" hidden></div>
+      </div>
+
+      <section aria-labelledby="playback-title" class="section playback">
+        <div class="section-heading">
+          <h2 id="playback-title" data-icon="video">相机回放</h2>
+          <label class="episode-picker">
+            <span>Episode</span>
+            <select id="playback-episode" aria-label="回放 Episode" disabled>
+              <option value="">未选择</option>
+            </select>
+          </label>
+        </div>
+        <div class="viewer">
+          <div id="cameras" class="camera-grid">
+            <div class="empty camera-empty">等待可播放的 Episode</div>
+          </div>
+          <div class="transport" id="transport" hidden>
+            <div class="transport-controls">
+              <button id="play" type="button" class="play-button" aria-label="播放" title="播放 / 暂停（空格）"></button>
+              <button id="step-back" type="button" class="icon-button" data-icon="back" aria-label="上一帧" title="上一帧（←）"></button>
+              <button id="step-forward" type="button" class="icon-button" data-icon="forward" aria-label="下一帧" title="下一帧（→）"></button>
+              <span class="counter" id="time-readout"></span>
+            </div>
+            <div class="timeline">
+              <input id="seek" type="range" min="0" max="0" step="1" value="0" aria-label="回放帧">
+            </div>
+            <div class="transport-info">
+              <span class="frame-counter" id="frame-readout"></span>
+              <select id="speed" aria-label="播放速度" title="播放速度">
+                <option value=".25">0.25×</option>
+                <option value=".5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="joint-title" class="section trajectory">
+        <div class="section-heading chart-heading">
+          <h2 id="joint-title" data-icon="activity">关节轨迹</h2>
+          <div class="signals" role="group" aria-label="轨迹信号">
+            <button type="button" data-signal="position" aria-pressed="true">状态位置</button>
+            <button type="button" data-signal="velocity" aria-pressed="false">状态速度</button>
+            <button type="button" data-signal="command" aria-pressed="false">指令位置</button>
+          </div>
+        </div>
+        <div class="comparison">
+          <div id="legend" class="legend" aria-label="叠加中的 Episode"></div>
+          <span id="charts-hint" class="chart-note">按 Episode 起点对齐 · 拖动轨迹定位回放</span>
+        </div>
+        <div id="charts" class="charts" aria-live="off">
+          <div class="empty chart-empty">在左侧勾选 Episode 以叠加关节轨迹。</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="directory-dialog" aria-labelledby="directory-title">
+    <form id="directory-form">
+      <header class="directory-header">
+        <h2 id="directory-title">切换数据目录</h2>
+        <button id="close-directory" type="button" class="icon-button" aria-label="关闭" data-icon="close"></button>
+      </header>
+      <div class="directory-body">
+        <label for="directory-path">目录路径</label>
+        <div class="directory-path-row">
+          <input id="directory-path" type="text" placeholder="/path/to/dataset" autocomplete="off" spellcheck="false" autofocus>
+          <button id="browse-directory" type="button" class="button secondary">查看</button>
+        </div>
+        <div class="directory-navigation">
+          <button id="parent-directory" type="button" class="button secondary" data-icon="up" disabled>上一级</button>
+          <select id="recent-directory" aria-label="最近打开的目录" hidden></select>
+        </div>
+        <div id="directory-list" class="directory-list" aria-label="子目录" aria-live="polite"></div>
+        <p id="directory-status" role="status" hidden></p>
+      </div>
+      <footer class="directory-actions">
+        <button id="default-directory" type="button" class="button secondary" hidden>恢复启动目录</button>
+        <button id="open-directory" type="submit" class="button primary">打开目录</button>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>
