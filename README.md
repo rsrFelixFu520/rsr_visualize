@@ -9,8 +9,8 @@ Linux x86_64 便携包内置 Python 运行时和网页资源。目标机器需�
 解压后从完整目录启动。
 
 ```bash
-tar -xzf rsr-visualize-0.2.0-linux-x86_64.tar.gz
-cd rsr-visualize-0.2.0-linux-x86_64
+tar -xzf rsr-visualize-0.2.1-linux-x86_64.tar.gz
+cd rsr-visualize-0.2.1-linux-x86_64
 ./rsr-visualize
 ```
 
@@ -20,7 +20,7 @@ cd rsr-visualize-0.2.0-linux-x86_64
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install --no-index ./rsr_visualize-0.2.0-py3-none-any.whl
+.venv/bin/pip install --no-index ./rsr_visualize-0.2.1-py3-none-any.whl
 .venv/bin/rsr-visualize
 ```
 
