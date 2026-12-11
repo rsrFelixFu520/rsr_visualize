@@ -1,12 +1,15 @@
 """Normalize captured datasets into the viewer's episode model."""
 
 from collections import Counter
+from codecs import utf_8_decode
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 import re
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import Callable
 
 
@@ -34,6 +37,22 @@ class Episode:
     cameras: tuple[Camera, ...] = ()
     task: dict | None = None
     clock: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodeEntry:
+    summary: dict
+    manifest: str
+    format: str
+
+
+MANIFEST_ERRORS = (OSError, ValueError, RuntimeError, OverflowError)
+MANIFEST_PREFIX_SIZE = 16 * 1024
+JSON_DECODER = json.JSONDecoder()
+JSON_WHITESPACE = re.compile(r"[ \t\n\r]*")
+JSON_FIELD_SEPARATOR = re.compile(r"[ \t\n\r]*:[ \t\n\r]*")
+JSON_NEXT_FIELD = re.compile(r"[ \t\n\r]*,[ \t\n\r]*")
+LABEL_SUFFIX = re.compile(r"_(?=[-+]?\d)")
 
 
 def object_or_empty(value):
@@ -149,13 +168,76 @@ def read_cameras(directory, frames, times, origin):
             yield Camera(name, stamps, tuple(images[time] for time in stamps), missing)
 
 
-def read_custom01(manifest, summary):
-    payload = json.loads(manifest.read_text(encoding="utf-8"))
-    info = object_or_empty(object_or_empty(payload).get("info"))
+def finite_metadata_number(value):
+    try:
+        return number(value)
+    except OverflowError:
+        return None
+
+
+def read_episode_variables(info):
+    """Expose published sampling labels without making them required for replay."""
+    parameters = object_or_empty(info.get("episode_parameters"))
+    configured = object_or_empty(parameters.get("configured"))
+    variables = {
+        "angle_deg": configured.get("edge_angle_deg"),
+        "lighting_scale": configured.get("ceiling_fixture_scale"),
+        "speed_m_s": configured.get("speed_m_s"),
+        "position_m": configured.get("lateral_offset_m"),
+        "edge_clearance_m": configured.get("inset_m"),
+        "cap_direction": configured.get("cap_direction"),
+        "pusher_outfit": object_or_empty(parameters.get("bottle_pusher")).get("outfit"),
+        **object_or_empty(parameters.get("variables")),
+    }
+    scalars = (
+        "angle_deg", "lighting_scale", "speed_m_s", "position_m", "edge_clearance_m",
+        "track_start_x_m", "track_full_x_m", "descent_start_x_m", "close_x_m", "launch_s",
+    )
+    categories = (
+        "cap_direction", "pusher_outfit", "table_material", "bottle_material",
+        "robot_material", "wrist_material", "wall_material", "light_tint",
+    )
+
+    result = {key: value for key in scalars if (value := finite_metadata_number(variables.get(key))) is not None}
+    for key in categories:
+        value = variables.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value
+    for key, length in (("initial_joint_offsets_deg", 6), ("fill_color_rgb", 3)):
+        value = variables.get(key)
+        if isinstance(value, list) and len(value) == length:
+            components = [finite_metadata_number(item) for item in value]
+            if any(item is not None for item in components):
+                result[key] = components
+    return result
+
+
+def read_table_readbacks(table_frame):
+    """Keep measured bottle positions and tracking errors separate from sampled gate values."""
+    readbacks = {}
+    for event in ("track_start", "track_full", "descent_gate", "close_start", "first_bilateral_contact"):
+        position = table_frame.get(f"bottle_center_at_{event}_xy_m")
+        if isinstance(position, list) and len(position) == 2:
+            if (x := finite_metadata_number(position[0])) is not None:
+                readbacks[f"{event}_x_m"] = x
+
+    preparation = object_or_empty(table_frame.get("track_preparation"))
+    for stage in ("start", "full_tracking"):
+        entry = object_or_empty(preparation.get(stage))
+        for field in ("time_s", "horizontal_error_m", "vertical_error_m"):
+            if (value := finite_metadata_number(entry.get(field))) is not None:
+                readbacks[f"track_preparation.{stage}.{field}"] = value
+    return readbacks
+
+
+def frame_rate(info):
     fps = number(info.get("fps"))
-    frames = object_or_empty(payload).get("data")
     if fps is None or fps <= 0:
         raise ValueError("info.fps 缺失或无效")
+    return fps
+
+
+def frame_indices(frames):
     if not isinstance(frames, list) or not frames or any(not isinstance(row, dict) for row in frames):
         raise ValueError("data 需要包含至少一条有效的帧记录")
     indices = tuple(frame.get("idx") for frame in frames)
@@ -163,6 +245,103 @@ def read_custom01(manifest, summary):
         previous >= current for previous, current in zip(indices, indices[1:])
     ):
         raise ValueError("帧 idx 必须为严格递增的非负整数")
+    return indices
+
+
+def custom01_metadata(info, fps):
+    parameters = object_or_empty(info.get("episode_parameters"))
+    coordinate_frame = parameters.get("coordinate_frame", "world")
+    if coordinate_frame == "usd_world":
+        coordinate_frame = "world"
+    metadata = {
+        "status": "ready",
+        "fps": fps,
+        "formatVersion": info.get("version") if isinstance(info.get("version"), str) else "",
+        "episodeVariables": read_episode_variables(info),
+        "episodeCoordinateFrame": coordinate_frame if coordinate_frame in ("table", "world") else None,
+    }
+    if coordinate_frame == "table":
+        readbacks = read_table_readbacks(object_or_empty(parameters.get("table_frame")))
+        if readbacks:
+            metadata["episodeReadbacks"] = readbacks
+    return metadata
+
+
+def custom01_prefix(text):
+    """Read the producer's top-level metadata and first frame from a bounded prefix."""
+    start = JSON_WHITESPACE.match(text).end()
+    if text[start:start + 1] != "{":
+        return None
+    cursor = JSON_WHITESPACE.match(text, start + 1).end()
+    info = None
+    try:
+        while True:
+            key, cursor = JSON_DECODER.raw_decode(text, cursor)
+            separator = JSON_FIELD_SEPARATOR.match(text, cursor)
+            if not isinstance(key, str) or not separator:
+                return None
+            cursor = separator.end()
+            if key == "data":
+                if not isinstance(info, dict) or text[cursor:cursor + 1] != "[":
+                    return None
+                cursor = JSON_WHITESPACE.match(text, cursor + 1).end()
+                frame, _ = JSON_DECODER.raw_decode(text, cursor)
+                return info, [frame]
+            value, cursor = JSON_DECODER.raw_decode(text, cursor)
+            if key == "info":
+                info = value
+            separator = JSON_NEXT_FIELD.match(text, cursor)
+            if not separator:
+                return None
+            cursor = separator.end()
+    except json.JSONDecodeError:
+        return None
+
+
+def check_position(info, frames, groups):
+    first_line = next(read_series(info, frames, groups), None)
+    if first_line is None or first_line["signal"] != "position":
+        raise ValueError("未找到已声明的机械臂状态位置")
+
+
+def summarize_custom01(manifest):
+    with open(manifest, "rb") as stream:
+        prefix = stream.read(MANIFEST_PREFIX_SIZE)
+        for limit in (MANIFEST_PREFIX_SIZE, 4 * MANIFEST_PREFIX_SIZE):
+            if len(prefix) != limit:
+                break
+            header = custom01_prefix(utf_8_decode(prefix, "strict", False)[0])
+            if header is not None:
+                info, frames = header
+                try:
+                    fps = frame_rate(info)
+                    frame_indices(frames)
+                    check_position(info, frames, arm_groups(info))
+                except ValueError:
+                    break  # Older captures may only have joint positions in later frames.
+                else:
+                    return custom01_metadata(info, fps)
+            if limit == MANIFEST_PREFIX_SIZE:
+                prefix += stream.read(3 * MANIFEST_PREFIX_SIZE)
+        prefix += stream.read()
+    payload = object_or_empty(json.loads(prefix.decode("utf-8")))
+    info = object_or_empty(payload.get("info"))
+    fps = frame_rate(info)
+    frames = payload.get("data")
+    indices = frame_indices(frames)
+    groups = arm_groups(info)
+    check_position(info, frames, groups)
+    times, _, _ = read_clock(frames, indices, groups, fps)
+    return {**custom01_metadata(info, fps), "duration": times[-1]}
+
+
+def read_custom01(manifest, summary):
+    manifest = Path(manifest)
+    payload = object_or_empty(json.loads(manifest.read_text(encoding="utf-8")))
+    info = object_or_empty(payload.get("info"))
+    fps = frame_rate(info)
+    frames = payload.get("data")
+    indices = frame_indices(frames)
     groups = arm_groups(info)
     series = tuple(read_series(info, frames, groups))
     if not any(line["signal"] == "position" for line in series):
@@ -176,49 +355,88 @@ def read_custom01(manifest, summary):
     return Episode(
         {
             **summary,
-            "status": "ready",
-            "fps": fps,
+            **custom01_metadata(info, fps),
             "frameCount": len(frames),
             "duration": times[-1],
             "cameraCount": len(cameras),
-            "formatVersion": info.get("version") if isinstance(info.get("version"), str) else "",
         },
         times, indices, series, cameras, task, clock,
     )
+
+
+def data_manifest(directory):
+    path = os.path.join(directory, "data.json")
+    try:
+        mode = os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return path, False
+    if S_ISLNK(mode):
+        path = os.path.realpath(path)
+        return path, os.path.isfile(path)
+    return path, S_ISREG(mode)
 
 
 def custom01_locations(root):
     if root.is_file():
         if root.name == "data.json":
             parent = root.parent
-            yield parent.parent if parent.name == "data" else parent, root
+            yield (parent.parent if parent.name == "data" else parent).name, str(root), True
         return
-    for manifest in (root / "data.json", root / "data" / "data.json"):
-        if manifest.is_file():
-            name_path = root.parent if root.name == "data" else root
-            yield name_path, manifest
-            return
+    name = (root.parent if root.name == "data" else root).name
+    direct, published = data_manifest(root)
+    if published:
+        yield name, direct, True
+        return
+    nested, published = data_manifest(os.path.realpath(root / "data"))
+    if published:
+        yield name, nested, True
+        return
     if (root / "colors").is_dir() or (root / "cache" / "request.json").is_file():
-        yield root.parent if root.name == "data" else root, root / "data.json"
+        yield name, direct, False
         return
-    for child in sorted(root.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
+    with os.scandir(root) as entries:
+        children = sorted((child for child in entries if not child.name.startswith(".") and child.is_dir()),
+                          key=lambda child: child.name)
+    for child in children:
+        directory = os.path.realpath(child.path) if child.is_symlink() else child.path
+        direct, published = data_manifest(directory)
+        if published or os.path.isdir(os.path.join(directory, "colors")):
+            yield child.name, direct, published
             continue
-        direct = child / "data.json"
-        nested = child / "data" / "data.json"
-        if direct.is_file() or (child / "colors").is_dir():
-            yield child, direct
-        elif nested.is_file() or (child / "data").is_dir():
-            yield child, nested
+        nested = os.path.join(directory, "data")
+        try:
+            mode = os.lstat(nested).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if S_ISLNK(mode):
+            nested = os.path.realpath(nested)
+            if not os.path.isdir(nested):
+                continue
+        elif not S_ISDIR(mode):
+            continue
+        manifest, published = data_manifest(nested)
+        yield child.name, manifest, published
 
 
 @dataclass(frozen=True)
 class Adapter:
     locations: Callable
+    summarize: Callable
     read: Callable
 
 
-ADAPTERS = {"custom01": Adapter(custom01_locations, read_custom01)}
+ADAPTERS = {"custom01": Adapter(custom01_locations, summarize_custom01, read_custom01)}
+
+
+def manifest_summary(adapter, manifest, published):
+    if published:
+        try:
+            return adapter.summarize(manifest)
+        except FileNotFoundError:
+            pass
+        except MANIFEST_ERRORS as error:
+            return {"status": "invalid", "reason": str(error)}
+    return {"status": "pending", "reason": "尚未发布 data.json"}
 
 
 def read_catalog(sources):
@@ -240,30 +458,29 @@ def read_catalog(sources):
         if not locations:
             source_row["error"] = "找不到 custom01 episode"
             continue
-        names = [re.split(r"_(?=[-+]?\d)", path.name, maxsplit=1)[0] for path, _ in locations]
-        counts = Counter(names)
-        for (path, manifest), label in zip(locations, names):
-            manifest = manifest.resolve()
-            scope = source.path if source.path.is_dir() else source.path.parent
-            if not manifest.is_relative_to(scope):
+        labels = [LABEL_SUFFIX.split(name, maxsplit=1)[0] for name, _, _ in locations]
+        counts = Counter(labels)
+        scope = source.path if source.path.is_dir() else source.path.parent
+        prefix = os.path.normcase(str(scope)).rstrip(os.sep) + os.sep
+        for (name, manifest, published), label in zip(locations, labels):
+            if not os.path.normcase(manifest).startswith(prefix):
                 continue
             episode_id = sha256(f"{source_id}\0{manifest}".encode()).hexdigest()[:20]
             summary = {
                 "id": episode_id,
-                "name": path.name,
-                "label": label if counts[label] == 1 else path.name,
+                "name": name,
+                "label": label if counts[label] == 1 else name,
                 "source": source_id,
+                "order": len(episodes),
+                **manifest_summary(adapter, manifest, published),
             }
-            if manifest.is_file():
-                try:
-                    episode = adapter.read(manifest, summary)
-                except (OSError, ValueError, RuntimeError, OverflowError) as error:
-                    episode = Episode({**summary, "status": "invalid", "reason": str(error)})
+            if episode_id in episodes:
+                summary["order"] = episodes[episode_id].summary["order"]
+                source_row["ready"] -= episodes[episode_id].summary["status"] == "ready"
             else:
-                episode = Episode({
-                    **summary, "status": "pending", "reason": "尚未发布 data.json",
-                })
-            episodes[episode_id] = episode
-            source_row["count"] += 1
-            source_row["ready"] += episode.summary["status"] == "ready"
+                source_row["count"] += 1
+            episodes[episode_id] = EpisodeEntry(summary, manifest, source.format)
+            source_row["ready"] += summary["status"] == "ready"
+        if not source_row["count"]:
+            source_row["error"] = "找不到数据源范围内的 custom01 episode"
     return source_rows, episodes

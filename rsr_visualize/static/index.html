@@ -35,14 +35,39 @@
           <input id="search" type="search" placeholder="搜索 Episode" aria-label="搜索 Episode 或数据集" autocomplete="off">
         </label>
       </div>
+      <div class="selection-actions">
+        <button id="select-page" type="button" class="button secondary" disabled>全选本页</button>
+        <button id="select-all" type="button" class="button secondary" disabled>全选全部</button>
+      </div>
       <div id="catalog" class="catalog">
         <p class="muted">正在读取数据集…</p>
       </div>
+      <nav id="episode-pages" aria-label="Episode 分页" hidden>
+        <form id="episode-page-form">
+          <div class="pagination">
+            <button type="button" class="button secondary" data-previous>上一页</button>
+            <div class="page-jump">
+              <input id="episode-page" aria-label="页码" type="number" inputmode="numeric" min="1" value="1" required>
+              <span aria-live="polite"></span>
+            </div>
+            <button type="button" class="button secondary" data-next>下一页</button>
+          </div>
+          <div class="pagination episode-page-size">
+            <label>每页 <input id="episode-page-size" aria-label="每页 Episode 数量" type="number" inputmode="numeric" min="1" max="500" value="100" required> 条</label>
+            <button type="submit" class="button secondary">跳转</button>
+          </div>
+        </form>
+      </nav>
       <div class="sidebar-foot" id="sidebar-summary"></div>
     </aside>
 
     <main>
       <div id="notice" class="notice" role="status" hidden></div>
+      <div class="view-tabs" role="tablist" aria-label="数据视图">
+        <button id="display-tab" type="button" role="tab" aria-selected="true" aria-controls="display-view">展示</button>
+        <button id="statistics-tab" type="button" role="tab" aria-selected="false" aria-controls="statistics-view" tabindex="-1">统计</button>
+      </div>
+      <div id="display-view" role="tabpanel" aria-labelledby="display-tab" tabindex="0">
       <div class="page-header">
         <div>
           <h1>轨迹对比</h1>
@@ -105,6 +130,31 @@
           <div class="empty chart-empty">在左侧勾选 Episode 以叠加关节轨迹。</div>
         </div>
       </section>
+      </div>
+      <section id="statistics-view" role="tabpanel" aria-labelledby="statistics-tab" tabindex="0" hidden>
+        <div class="page-header stats-header">
+          <div>
+            <h1>采集变量分布</h1>
+            <p id="statistics-summary" role="status"></p>
+          </div>
+          <div class="stats-controls">
+            <label class="stats-source">
+              <span>统计范围</span>
+              <select id="statistics-scope">
+                <option value="all">统计全部</option>
+                <option value="page">统计本页</option>
+              </select>
+            </label>
+            <label class="stats-source">
+              <span>数据源</span>
+              <select id="statistics-source" aria-label="统计数据源">
+                <option value="">全部数据源</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div id="statistics-charts"></div>
+      </section>
     </main>
   </div>
 
@@ -123,8 +173,14 @@
         <div class="directory-navigation">
           <button id="parent-directory" type="button" class="button secondary" data-icon="up" disabled>上一级</button>
           <select id="recent-directory" aria-label="最近打开的目录" hidden></select>
+          <input id="directory-search" type="search" placeholder="搜索子目录" aria-label="搜索子目录" autocomplete="off" disabled>
         </div>
         <div id="directory-list" class="directory-list" aria-label="子目录" aria-live="polite"></div>
+        <nav id="directory-pages" class="pagination" aria-label="子目录分页" hidden>
+          <button type="button" class="button secondary" data-previous>上一页</button>
+          <span aria-live="polite"></span>
+          <button type="button" class="button secondary" data-next>下一页</button>
+        </nav>
         <p id="directory-status" role="status" hidden></p>
       </div>
       <footer class="directory-actions">

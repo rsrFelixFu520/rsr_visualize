@@ -1,4 +1,5 @@
 import {Charts, closestFrame, frameAt, node} from "./charts.js";
+import {renderStatistics, summarizeStatistics} from "./statistics.js";
 
 const $ = selector => document.querySelector(selector);
 const shapes = {
@@ -27,16 +28,33 @@ for (const element of document.querySelectorAll("[data-icon]")) element.prepend(
 
 const palette = ["#2d5ae9", "#009572", "#e0543c", "#8b54cc", "#bd7900", "#287eab",
   "#bc427f", "#57731a", "#79654a", "#6167ae"];
+const defaultPageSize = 100;
+const comparisonLimit = 40;
+const detailCacheLimit = 64;
 
 const state = {
+  catalog: null,
+  legacyEpisodes: null,
   sources: [],
   episodes: [],
+  page: 0,
+  pageSize: defaultPageSize,
+  pageSearch: "",
+  invalid: new Map(),
+  firstReady: null,
   selected: new Map(),
+  allSelected: false,
+  excluded: new Set(),
   active: null,
 };
 const catalog = $("#catalog");
 const search = $("#search");
+const pageInput = $("#episode-page");
+const pageSizeInput = $("#episode-page-size");
+const selectPage = $("#select-page");
+const selectAll = $("#select-all");
 const legend = $("#legend");
+const chartsHint = $("#charts-hint");
 const notice = $("#notice");
 const seek = $("#seek");
 const speed = $("#speed");
@@ -49,11 +67,16 @@ const directoryButton = $("#choose-directory");
 const directoryDialog = $("#directory-dialog");
 const directoryInput = $("#directory-path");
 const directoryList = $("#directory-list");
+const directorySearch = $("#directory-search");
 const directoryStatus = $("#directory-status");
 const parentDirectory = $("#parent-directory");
 const recentDirectory = $("#recent-directory");
 const defaultDirectory = $("#default-directory");
 const openDirectory = $("#open-directory");
+const tabs = [...document.querySelectorAll(".view-tabs [role=tab]")];
+const statisticsView = $("#statistics-view");
+const statisticsSource = $("#statistics-source");
+const statisticsScope = $("#statistics-scope");
 const signalInputs = Array.from(document.querySelectorAll(".signals input"));
 const signalStorageKey = "rsr-visualize/visible-signals";
 const charts = new Charts($("#charts"), (time, dragging) => {
@@ -62,30 +85,97 @@ const charts = new Charts($("#charts"), (time, dragging) => {
 const playback = {data: null, items: [], index: null, time: 0, mode: "paused", sequence: 0, raf: 0};
 let requests = new Map();
 let chartsSequence = 0;
+let comparisonTask = Promise.resolve();
 let activeSequence = 0;
-let directorySequence = 0;
 let directoryAction = null;
+let browseAction = null;
+let episodePageAction = null;
+let statisticsAction = null;
+let searchTimer;
+let directorySearchTimer;
+let browsedPath = null;
 const directoryStorageKey = "rsr-visualize/directories";
 const preferences = readDirectoryPreferences();
 let currentDirectory = preferences.current;
 let recentDirectories = preferences.recent;
+const episodePages = pagination($("#episode-pages"), page => void loadEpisodePage(page), pageInput);
+const directoryPages = pagination($("#directory-pages"), page => void browseDirectory(browsedPath, page));
 
 async function api(url, options = {}) {
   const response = await fetch(url, {cache: "no-store", ...options});
   const body = await response.json();
-  if (!response.ok) throw new Error(body.error || `读取失败 (${response.status})`);
+  if (!response.ok) throw Object.assign(new Error(body.error || `读取失败 (${response.status})`),
+    {episode: body.episode});
   return body;
 }
 
+function pagination(element, navigate, input = null) {
+  const previous = element.querySelector("[data-previous]");
+  const next = element.querySelector("[data-next]");
+  const label = element.querySelector("span");
+  let page = 0;
+  previous.addEventListener("click", () => navigate(page - 1));
+  next.addEventListener("click", () => navigate(page + 1));
+  return ({page: current, pageSize, total}) => {
+    const pages = Math.ceil(total / pageSize);
+    page = current;
+    element.hidden = !input && pages < 2;
+    previous.disabled = page === 0;
+    next.disabled = page >= pages - 1;
+    if (input) {
+      input.disabled = pages === 0;
+      input.value = pages ? page + 1 : "";
+      label.textContent = `/ ${pages} 页`;
+    } else {
+      label.textContent = `${page + 1} / ${pages} 页`;
+    }
+  };
+}
+
+function slicePage(items, page, pageSize) {
+  const total = items.length;
+  page = Math.min(Math.max(0, page), Math.floor(Math.max(0, total - 1) / pageSize));
+  const start = page * pageSize;
+  return {items: items.slice(start, start + pageSize), page, pageSize, total};
+}
+
+function episodePage(catalogId, legacy, sources, page, pageSize, search, signal) {
+  if (!legacy) {
+    const query = new URLSearchParams({page, pageSize, search});
+    return api(`/api/catalog/${catalogId}/episodes?${query}`, {signal});
+  }
+  const names = new Map(sources.map(source => [source.id, source.name]));
+  const term = search.trim().toLowerCase();
+  const rows = term ? legacy.filter(episode => `${names.get(episode.source)} ${episode.name}`.toLowerCase().includes(term)) : legacy;
+  const {items, ...bounds} = slicePage(rows, page, pageSize);
+  return {...bounds, episodes: items};
+}
+
 function episodeData(id) {
-  if (!requests.has(id)) {
-    const promise = api(`/api/episodes/${id}`).catch(error => {
-      if (requests.get(id) === promise) requests.delete(id);
+  const cache = requests;
+  let promise = cache.get(id);
+  if (promise) {
+    cache.delete(id);
+  } else {
+    const suffix = state.catalog ? `?catalog=${state.catalog}` : "";
+    promise = api(`/api/episodes/${id}${suffix}`).catch(error => {
+      if (cache.get(id) === promise) cache.delete(id);
+      if (cache === requests && error.episode?.status === "invalid") {
+        const source = state.sources.find(item => item.id === error.episode.source);
+        if (source && !state.invalid.has(id)) source.ready--;
+        state.invalid.set(id, error.episode);
+        state.selected.delete(id);
+        state.excluded.delete(id);
+        state.episodes = state.episodes.map(episode => episode.id === id ? error.episode : episode);
+        renderSelection();
+        if (!statisticsView.hidden) void drawStatistics();
+      }
       throw error;
     });
-    requests.set(id, promise);
   }
-  return requests.get(id);
+  cache.set(id, promise);
+  if (cache.size > detailCacheLimit) cache.delete(cache.keys().next().value);
+  return promise;
 }
 
 function seconds(value) {
@@ -93,7 +183,7 @@ function seconds(value) {
 }
 
 function decorate(episode) {
-  const slot = state.selected.get(episode.id) ?? 0;
+  const slot = episode.order ?? 0;
   const hue = ((slot - palette.length) * 137.508) % 360;
   const multiSource = state.sources.length > 1;
   const source = multiSource ? state.sources.find(item => item.id === episode.source)?.name : "";
@@ -114,15 +204,58 @@ function report(message) {
   notice.hidden = !message;
 }
 
+function showView(active) {
+  for (const tab of tabs) {
+    const selected = tab === active;
+    tab.setAttribute("aria-selected", selected);
+    tab.tabIndex = selected ? 0 : -1;
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !selected;
+  }
+  if (!statisticsView.hidden) {
+    pause();
+    void drawStatistics();
+  }
+  void drawComparison();
+}
+
+async function drawStatistics() {
+  statisticsAction?.abort();
+  const summary = $("#statistics-summary");
+  $("#statistics-charts").replaceChildren();
+  summary.textContent = "正在统计采集变量…";
+  if (!state.catalog && !state.legacyEpisodes) return;
+  const action = new AbortController();
+  statisticsAction = action;
+  const source = statisticsSource.value;
+  const currentPage = statisticsScope.value === "page";
+  const scope = currentPage ? `本页（第 ${state.page + 1} 页）` : "全部";
+  try {
+    if (state.legacyEpisodes) {
+      const rows = currentPage ? state.episodes : state.legacyEpisodes;
+      const result = summarizeStatistics(rows.filter(episode => (!source || episode.source === source) && !state.invalid.has(episode.id)));
+      renderStatistics(statisticsView, result, scope);
+      return;
+    }
+    const query = new URLSearchParams({source});
+    if (currentPage) {
+      query.set("page", state.page);
+      query.set("pageSize", state.pageSize);
+      query.set("search", state.pageSearch);
+    }
+    const result = await api(`/api/catalog/${state.catalog}/statistics?${query}`, {signal: action.signal});
+    if (!action.signal.aborted) renderStatistics(statisticsView, result, scope);
+  } catch (error) {
+    if (!action.signal.aborted) summary.textContent = error.message;
+  }
+}
+
 function renderCatalog() {
   const focus = document.activeElement?.dataset.episodeControl;
-  const term = search.value.trim().toLowerCase();
+  const term = state.pageSearch.trim();
   catalog.replaceChildren();
-  let visible = 0;
   for (const source of state.sources) {
-    const episodes = state.episodes.filter(episode =>
-      episode.source === source.id && (!term || `${source.name} ${episode.name}`.toLowerCase().includes(term)));
-    if (term && !episodes.length) continue;
+    const episodes = state.episodes.filter(episode => episode.source === source.id);
+    if (!episodes.length && (term || !source.error)) continue;
     const group = node("section", "source-group");
     const heading = node("h3", "source-head");
     heading.title = source.path;
@@ -132,8 +265,8 @@ function renderCatalog() {
     if (source.error) group.append(node("div", "source-error", source.error));
     for (const episode of episodes) {
       const ready = episode.status === "ready";
-      const active = episode.id === state.active;
-      const checked = state.selected.has(episode.id);
+      const active = episode.id === state.active?.id;
+      const checked = isSelected(episode);
       const row = node("div", `episode-row ${ready ? "ready" : "unavailable"}${active ? " active" : ""}`);
       row.title = ready ? episode.name : `${episode.name} · ${episode.reason}`;
       if (ready) {
@@ -142,17 +275,19 @@ function renderCatalog() {
         box.checked = checked;
         box.dataset.episodeControl = `compare-${episode.id}`;
         box.setAttribute("aria-label", `叠加 ${decorate(episode).label}`);
-        box.addEventListener("change", () => setComparison(episode.id, box.checked));
+        box.addEventListener("change", () => setComparison(episode, box.checked));
         const open = node("button", "episode-select");
         open.type = "button";
         open.dataset.episodeControl = `play-${episode.id}`;
         open.setAttribute("aria-label", `查看 ${decorate(episode).label}`);
         if (active) open.setAttribute("aria-current", "true");
         if (checked) open.append(dot(decorate(episode).color));
-        open.append(node("span", "episode-name", episode.label), node("span", "episode-meta", seconds(episode.duration)));
+        const duration = (active ? playback.data?.duration : undefined) ?? episode.duration;
+        open.append(node("span", "episode-name", episode.label));
+        if (Number.isFinite(duration)) open.append(node("span", "episode-meta", seconds(duration)));
         open.addEventListener("click", () => {
-          if (!checked) setComparison(episode.id, true, true);
-          else if (!active) void showEpisode(episode.id);
+          if (!checked) setComparison(episode, true, true);
+          else if (!active) activateEpisode(episode);
         });
         row.append(box, open);
       } else {
@@ -163,54 +298,134 @@ function renderCatalog() {
       }
       group.append(row);
     }
-    visible += episodes.length;
     catalog.append(group);
   }
-  if (!state.sources.length || (term && !visible)) {
+  if (!state.sources.length || (term && !state.episodes.length)) {
     catalog.append(node("p", "muted", term ? "未找到匹配的 Episode。" : "点「切换目录」打开数据。"));
   }
   if (focus) catalog.querySelector(`[data-episode-control="${focus}"]`)?.focus({preventScroll: true});
-  const ready = state.episodes.filter(episode => episode.status === "ready").length;
+  const ready = readyCount();
+  const selected = selectedCount();
+  const count = state.sources.reduce((total, source) => total + source.count, 0);
   $("#sidebar-summary").replaceChildren(icon("database"), node("span", "",
-    `${ready} / ${state.episodes.length} 条可用 · 已叠加 ${state.selected.size} 条`));
+    `${ready} / ${count} 条可用 · 已选 ${selected} 条`));
+  const page = readyEpisodesOnPage();
+  selectPage.disabled = !page.length;
+  selectPage.textContent = page.length && page.every(isSelected) ? "取消本页" : "全选本页";
+  selectAll.disabled = ready === 0;
+  selectAll.textContent = ready && selected === ready ? "取消全选" : "全选全部";
 }
 
-function selectedEpisodes() {
-  return state.episodes.filter(episode => state.selected.has(episode.id));
+function showEpisodePage(result, term) {
+  state.page = result.page;
+  state.pageSize = result.pageSize;
+  state.pageSearch = term;
+  state.episodes = result.episodes.map(episode => state.invalid.get(episode.id) ?? episode);
+  pageSizeInput.value = result.pageSize;
+  episodePages(result);
+  catalog.scrollTop = 0;
+}
+
+async function loadEpisodePage(page = 0, pageSize = state.pageSize) {
+  clearTimeout(searchTimer);
+  if (!state.catalog && !state.legacyEpisodes) return;
+  episodePageAction?.abort();
+  const action = new AbortController();
+  episodePageAction = action;
+  const term = search.value;
+  catalog.setAttribute("aria-busy", "true");
+  try {
+    const result = await episodePage(state.catalog, state.legacyEpisodes, state.sources, page, pageSize, term, action.signal);
+    if (!action.signal.aborted && term === search.value) {
+      showEpisodePage(result, term);
+      if (state.allSelected || state.selected.size > comparisonLimit) refreshSelection();
+      else renderSelection();
+      if (!statisticsView.hidden && statisticsScope.value === "page") void drawStatistics();
+    }
+  } catch (error) {
+    if (!action.signal.aborted) report(error.message);
+  } finally {
+    if (episodePageAction === action) catalog.removeAttribute("aria-busy");
+  }
+}
+
+function readyCount() {
+  return state.sources.reduce((total, source) => total + source.ready, 0);
+}
+
+function selectedCount() {
+  return state.allSelected ? readyCount() - state.excluded.size : state.selected.size;
+}
+
+function isSelected(episode) {
+  return episode?.status === "ready" && !state.invalid.has(episode.id) &&
+    (state.allSelected ? !state.excluded.has(episode.id) : state.selected.has(episode.id));
+}
+
+function readyEpisodesOnPage() {
+  return state.episodes.filter(episode => episode.status === "ready");
+}
+
+function selections(limit, includePage) {
+  const episodes = new Map();
+  const groups = [[state.active], includePage ? state.episodes : [], state.selected.values()];
+  for (const group of groups) {
+    for (const episode of group) {
+      if (isSelected(episode)) episodes.set(episode.id, episode);
+      if (episodes.size === limit) return [...episodes.values()];
+    }
+  }
+  return [...episodes.values()];
 }
 
 function renderSelection() {
   renderCatalog();
-  const selected = selectedEpisodes();
+  const selected = selections(Number(pageSizeInput.max) + 1, state.allSelected || state.selected.size > Number(pageSizeInput.max));
+  selected.sort((a, b) => a.order - b.order);
   episodePicker.replaceChildren(...selected.map(episode => new Option(decorate(episode).label, episode.id)));
   if (!selected.length) episodePicker.add(new Option("未选择", ""));
-  episodePicker.value = state.active ?? "";
+  episodePicker.value = isSelected(state.active) ? state.active.id : "";
   episodePicker.disabled = !selected.length;
 }
 
-function setComparison(id, enabled, replaceActive = false) {
-  if (enabled) {
-    if (replaceActive) state.selected.delete(state.active);
-    const used = new Set(state.selected.values());
-    let slot = 0;
-    while (used.has(slot)) slot++;
-    state.selected.set(id, slot);
-  } else {
-    state.selected.delete(id);
-  }
-  const active = replaceActive ? id : selectedActive();
-  if (active !== state.active) void showEpisode(active);
+function setSelected(episode, enabled) {
+  if (state.allSelected) {
+    if (enabled) state.excluded.delete(episode.id);
+    else state.excluded.add(episode.id);
+  } else if (enabled) state.selected.set(episode.id, episode);
+  else state.selected.delete(episode.id);
+}
+
+function refreshSelection(preferred = selectedActive()) {
+  if (preferred?.id !== state.active?.id) void showEpisode(preferred);
   else renderSelection();
   void drawComparison();
 }
 
-function selectedActive() {
-  return state.selected.has(state.active) ? state.active : (selectedEpisodes()[0]?.id ?? null);
+function setComparison(episode, enabled, replaceActive = false) {
+  if (replaceActive && isSelected(state.active)) setSelected(state.active, false);
+  setSelected(episode, enabled);
+  refreshSelection(replaceActive ? episode : selectedActive());
 }
 
-async function drawComparison() {
+function selectedActive() {
+  if (isSelected(state.active)) return state.active;
+  return selections(1, true)[0] ?? (isSelected(state.firstReady) ? state.firstReady : null);
+}
+
+function activateEpisode(episode) {
+  void showEpisode(episode);
+  if (state.allSelected || state.selected.size > comparisonLimit) void drawComparison();
+}
+
+function drawComparison() {
   const sequence = ++chartsSequence;
-  const selected = selectedEpisodes();
+  if (!statisticsView.hidden) return Promise.resolve();
+  const selected = selections(comparisonLimit, state.allSelected || state.selected.size > comparisonLimit);
+  const count = selectedCount();
+  chartsHint.textContent = selected.length < count ?
+    `已选 ${count} 条 · 当前绘制 ${selected.length} 条，优先显示回放和本页` :
+    "按 Episode 起点对齐 · 拖动轨迹定位回放";
   legend.replaceChildren();
   for (const episode of selected) {
     const {color, label} = decorate(episode);
@@ -219,19 +434,40 @@ async function drawComparison() {
     button.title = `移出叠加 · ${label}`;
     button.setAttribute("aria-label", `移出叠加 ${label}`);
     button.append(dot(color), node("span", "", label), node("span", "legend-close", "×"));
-    button.addEventListener("click", () => setComparison(episode.id, false));
+    button.addEventListener("click", () => setComparison(episode, false));
     legend.append(button);
   }
   if (!selected.length) {
-    legend.textContent = "未选择 Episode";
-    charts.render([], visibleSignals(), decorate, "在左侧勾选 Episode 以叠加关节轨迹。");
-    return;
+    legend.textContent = count ? "本页暂无已选 Episode" : "未选择 Episode";
+    charts.render([], visibleSignals(), decorate, count ? "翻页或搜索所选 Episode 查看关节轨迹。" :
+      "在左侧勾选 Episode 以叠加关节轨迹。");
+    return Promise.resolve();
   }
-  const results = await Promise.allSettled(selected.map(episode => episodeData(episode.id)));
-  if (sequence !== chartsSequence) return;
-  const episodes = results.filter(result => result.status === "fulfilled").map(result => result.value);
-  if (episodes.length !== selected.length) report("部分已选 Episode 读取失败，请刷新数据后重试。");
-  charts.render(episodes, visibleSignals(), decorate, episodes.length ? "" : "已选 Episode 暂时无法读取。");
+  if (selected.some(episode => !requests.has(episode.id))) {
+    charts.render([], visibleSignals(), decorate, `正在读取 ${selected.length} 条 Episode 的关节轨迹…`);
+  }
+  comparisonTask = comparisonTask.then(async () => {
+    const episodes = [];
+    const pending = selected.entries();
+    await Promise.all(Array.from({length: 4}, async () => {
+      for (const [index, episode] of pending) {
+        if (sequence !== chartsSequence) return;
+        try {
+          const detail = await episodeData(episode.id);
+          episodes[index] = {...detail, order: episode.order};
+        } catch {
+          // A failed Episode can be skipped while the other curves load.
+        }
+      }
+    }));
+    if (sequence !== chartsSequence) return;
+    const loaded = episodes.filter(Boolean);
+    if (loaded.length !== selected.length) report("部分已选 Episode 读取失败，请刷新数据后重试。");
+    charts.render(loaded, visibleSignals(), decorate, loaded.length ? "" : "已选 Episode 暂时无法读取。");
+  }).catch(error => {
+    if (sequence === chartsSequence) report(error.message);
+  });
+  return comparisonTask;
 }
 
 function visibleSignals() {
@@ -250,7 +486,10 @@ function showFrame() {
   const {data, items, index} = playback;
   if (!data) return;
   for (const {image, video, camera} of items) {
-    if (video.hidden) image.src = `${camera.frameUrl}?index=${index}`;
+    if (!video.hidden) continue;
+    const url = new URL(camera.frameUrl, window.location.href);
+    url.searchParams.set("index", index);
+    image.src = url.href;
   }
 }
 
@@ -327,7 +566,8 @@ function cameraCard(camera) {
   return {camera, image, video, message};
 }
 
-async function showEpisode(id) {
+async function showEpisode(summary) {
+  const id = summary?.id;
   const sequence = ++activeSequence;
   pause(false);
   for (const {video} of playback.items) {
@@ -337,7 +577,7 @@ async function showEpisode(id) {
   playback.items = [];
   playback.data = null;
   playback.index = null;
-  state.active = id;
+  state.active = summary;
   if (!id) playback.time = 0;
   renderSelection();
   transport.hidden = true;
@@ -345,7 +585,8 @@ async function showEpisode(id) {
   $("#dataset-meta").hidden = true;
   $("#task").textContent = id ? "正在读取 Episode…" : "选择 Episode 查看相机画面和关节轨迹。";
   $("#task").title = "";
-  player.replaceChildren(node("div", "empty camera-empty", id ? "正在读取相机画面…" : "勾选 Episode 查看相机画面"));
+  const idle = selectedCount() ? "在左栏点选一条已选 Episode 查看回放" : "勾选 Episode 查看相机画面";
+  player.replaceChildren(node("div", "empty camera-empty", id ? "正在读取相机画面…" : idle));
   if (!id) return;
   try {
     const episode = await episodeData(id);
@@ -358,6 +599,7 @@ async function showEpisode(id) {
     $("#dataset-meta").hidden = false;
     player.replaceChildren();
     playback.data = episode;
+    renderCatalog();
     playback.items = episode.cameras.map(cameraCard);
     if (!playback.items.length) player.append(node("div", "empty camera-empty", "这个 Episode 没有可读取的相机画面。"));
     seek.max = episode.times.length - 1;
@@ -509,9 +751,9 @@ function saveDirectory(path) {
   }
 }
 
-function queryDirectory(action, path, signal) {
+function queryDirectory(action, path, signal, options = {}) {
   return api(`/api/directories/${action}`, {
-    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path}), signal,
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path, ...options}), signal,
   });
 }
 
@@ -521,21 +763,38 @@ function showDirectoryMessage(message, error = false) {
   directoryStatus.classList.toggle("error", error);
 }
 
-async function browseDirectory(path) {
-  if (directoryAction) return;
-  const sequence = ++directorySequence;
-  directoryInput.value = path;
-  directoryInput.title = path;
-  parentDirectory.disabled = true;
+async function browseDirectory(path, page) {
+  clearTimeout(directorySearchTimer);
+  if (directoryAction || path === null) return;
+  browseAction?.abort();
+  const action = new AbortController();
+  browseAction = action;
+  const navigate = page === undefined;
+  if (navigate) {
+    browsedPath = null;
+    directorySearch.value = "";
+    directorySearch.disabled = true;
+    directoryInput.value = directoryInput.title = path;
+    parentDirectory.disabled = true;
+  }
   showDirectoryMessage("");
+  $("#directory-pages").hidden = true;
   directoryList.replaceChildren(node("p", "muted", "正在读取子目录…"));
   try {
-    const result = await queryDirectory("list", path);
-    if (sequence !== directorySequence || !directoryDialog.open) return;
-    if (directoryInput.value === path) {
+    const term = directorySearch.value;
+    let result = await queryDirectory("list", path, action.signal, {page: page ?? 0, search: term});
+    if (action.signal.aborted || !directoryDialog.open) return;
+    if (!Number.isInteger(result.page)) {
+      const matches = result.directories.filter(entry => entry.name.toLowerCase().includes(term.trim().toLowerCase()));
+      const {items, ...bounds} = slicePage(matches, page ?? 0, defaultPageSize);
+      result = {...result, ...bounds, directories: items};
+    }
+    if (navigate && directoryInput.value === path) {
       directoryInput.value = directoryInput.title = result.path;
       directoryInput.scrollLeft = directoryInput.scrollWidth;
     }
+    browsedPath = result.path;
+    directorySearch.disabled = false;
     parentDirectory.disabled = !result.parent;
     parentDirectory.dataset.path = result.parent ?? "";
     directoryList.replaceChildren(...result.directories.map(entry => {
@@ -546,9 +805,11 @@ async function browseDirectory(path) {
       button.addEventListener("click", () => void browseDirectory(entry.path));
       return button;
     }));
-    if (!result.directories.length) directoryList.append(node("p", "muted", "没有子目录"));
+    if (!result.directories.length) directoryList.append(node("p", "muted", term ? "没有匹配的子目录" : "没有子目录"));
+    directoryList.scrollTop = 0;
+    directoryPages(result);
   } catch (error) {
-    if (sequence !== directorySequence || !directoryDialog.open) return;
+    if (action.signal.aborted || !directoryDialog.open) return;
     directoryList.replaceChildren();
     showDirectoryMessage(error.message, true);
   }
@@ -571,9 +832,9 @@ async function switchDirectory(path) {
   if (directoryAction) return;
   const action = new AbortController();
   directoryAction = action;
-  directorySequence++;
+  browseAction?.abort();
   openDirectory.disabled = defaultDirectory.disabled = true;
-  showDirectoryMessage("正在读取数据目录…");
+  showDirectoryMessage("正在为数据目录建立索引…");
   try {
     const result = path === null ? await api("/api/catalog?refresh=1", {signal: action.signal}) :
       await queryDirectory("open", path, action.signal);
@@ -601,43 +862,87 @@ async function switchDirectory(path) {
   }
 }
 
-async function applyCatalog(result, keepSelection) {
-  const hadReadyEpisodes = state.episodes.some(episode => episode.status === "ready");
-  requests = new Map();
-  state.sources = result.sources;
-  state.episodes = result.episodes;
-  const ready = state.episodes.filter(episode => episode.status === "ready");
-  if (keepSelection && hadReadyEpisodes) {
-    const readyIds = new Set(ready.map(episode => episode.id));
-    for (const id of state.selected.keys()) {
-      if (!readyIds.has(id)) state.selected.delete(id);
+async function lookupReadyEpisodes(catalogId, legacy, ids) {
+  const ready = new Map();
+  if (legacy) {
+    const lookup = new Set(ids);
+    for (const episode of legacy) {
+      if (episode.status === "ready" && lookup.has(episode.id)) ready.set(episode.id, episode);
     }
-  } else {
-    state.selected = new Map(ready.slice(0, 1).map(episode => [episode.id, 0]));
+    return ready;
   }
+  for (let index = 0; index < ids.length; index += defaultPageSize) {
+    const query = new URLSearchParams({ids: ids.slice(index, index + defaultPageSize).join(",")});
+    const {episodes} = await api(`/api/catalog/${catalogId}/episodes?${query}`);
+    for (const episode of episodes) {
+      if (episode.status === "ready") ready.set(episode.id, episode);
+    }
+  }
+  return ready;
+}
+
+async function applyCatalog(result, keepSelection) {
+  const legacy = result.catalog ? null : result.episodes.map((episode, order) => ({...episode, order}));
+  const first = result.firstReady ?? legacy?.find(episode => episode.status === "ready") ?? null;
+  const retain = keepSelection && readyCount() > 0;
+  const allSelected = retain && state.allSelected;
+  const activeId = retain ? state.active?.id : null;
+  const ids = retain ? [...(allSelected ? state.excluded : state.selected.keys())] : [];
+  const term = keepSelection ? search.value : "";
+  const page = keepSelection ? state.page : 0;
+  const lookupIds = activeId && !ids.includes(activeId) ? [...ids, activeId] : ids;
+  episodePageAction?.abort();
+  catalog.removeAttribute("aria-busy");
+  clearTimeout(searchTimer);
+  statisticsAction?.abort();
+  const [pageResult, retained] = await Promise.all([
+    legacy || page || term || state.pageSize !== result.pageSize ?
+      episodePage(result.catalog, legacy, result.sources, page, state.pageSize, term) : result,
+    lookupReadyEpisodes(result.catalog, legacy, lookupIds),
+  ]);
+  requests = new Map();
+  state.catalog = result.catalog ?? null;
+  state.legacyEpisodes = legacy;
+  state.invalid.clear();
+  state.sources = result.sources;
+  state.firstReady = first;
+  state.active = retained.get(activeId) ?? null;
+  state.allSelected = allSelected;
+  state.excluded = new Set(allSelected ? ids.filter(id => retained.has(id)) : []);
+  state.selected = new Map(allSelected ? [] : retained);
+  if (!retain && first) state.selected.set(first.id, first);
+  const previousSource = statisticsSource.value;
+  statisticsSource.replaceChildren(new Option("全部数据源", ""));
+  for (const source of state.sources) statisticsSource.add(new Option(source.name, source.id));
+  statisticsSource.value = state.sources.some(source => source.id === previousSource) ? previousSource : "";
+  statisticsSource.disabled = state.sources.length < 2;
   if (!keepSelection) {
     search.value = "";
     playback.time = 0;
     charts.render([], visibleSignals(), decorate, "正在读取关节轨迹…");
   }
+  showEpisodePage(pageResult, term);
+  if (!statisticsView.hidden) void drawStatistics();
   await Promise.all([showEpisode(selectedActive()), drawComparison()]);
 }
 
 async function loadCatalog(refresh = false) {
   refreshButton.disabled = directoryButton.disabled = true;
-  report("");
+  report("正在为数据目录建立索引…");
   try {
     let result;
+    let fallback = false;
     if (currentDirectory) {
       try {
         result = await queryDirectory("open", currentDirectory);
       } catch (error) {
         if (refresh) throw error;
         saveDirectory(null);
-        report("上次打开的目录无法读取，已载入启动目录。");
+        fallback = true;
       }
     }
     result ??= await api(`/api/catalog${refresh ? "?refresh=1" : ""}`);
+    report(fallback ? "上次打开的目录无法读取，已载入启动目录。" : "");
     await applyCatalog(result, refresh);
   } catch (error) {
     report(`无法读取目录。 ${error.message}`);
@@ -647,26 +952,78 @@ async function loadCatalog(refresh = false) {
 }
 
 refreshButton.addEventListener("click", () => void loadCatalog(true));
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener("click", () => showView(tab));
+  tab.addEventListener("keydown", event => {
+    const target = {
+      ArrowLeft: tabs[(index + tabs.length - 1) % tabs.length],
+      ArrowRight: tabs[(index + 1) % tabs.length],
+      Home: tabs[0],
+      End: tabs.at(-1),
+    }[event.key];
+    if (!target) return;
+    event.preventDefault();
+    showView(target);
+    target.focus();
+  });
+}
+statisticsSource.addEventListener("change", () => void drawStatistics());
+statisticsScope.addEventListener("change", () => void drawStatistics());
 directoryButton.addEventListener("click", showDirectoryDialog);
 $("#close-directory").addEventListener("click", () => {
   directoryAction?.abort();
   directoryDialog.close();
 });
 directoryDialog.addEventListener("cancel", () => directoryAction?.abort());
+directoryDialog.addEventListener("close", () => {
+  browseAction?.abort();
+  clearTimeout(directorySearchTimer);
+});
 $("#browse-directory").addEventListener("click", () => void browseDirectory(directoryInput.value));
 parentDirectory.addEventListener("click", () => void browseDirectory(parentDirectory.dataset.path));
 recentDirectory.addEventListener("change", () => {
   if (recentDirectory.value) void browseDirectory(recentDirectory.value);
+});
+directorySearch.addEventListener("input", () => {
+  clearTimeout(directorySearchTimer);
+  directorySearchTimer = setTimeout(() => void browseDirectory(browsedPath, 0), 150);
+});
+directorySearch.addEventListener("keydown", event => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  void browseDirectory(browsedPath, 0);
 });
 defaultDirectory.addEventListener("click", () => void switchDirectory(null));
 $("#directory-form").addEventListener("submit", event => {
   event.preventDefault();
   void switchDirectory(directoryInput.value);
 });
-search.addEventListener("input", renderCatalog);
+search.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => void loadEpisodePage(), 150);
+});
+$("#episode-page-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const size = pageSizeInput.valueAsNumber;
+  const page = pageInput.disabled ? 0 : Math.min(Number.MAX_SAFE_INTEGER, pageInput.valueAsNumber - 1);
+  void loadEpisodePage(page, size);
+});
+selectPage.addEventListener("click", () => {
+  const page = readyEpisodesOnPage();
+  const enabled = !page.every(isSelected);
+  for (const episode of page) setSelected(episode, enabled);
+  refreshSelection();
+});
+selectAll.addEventListener("click", () => {
+  state.allSelected = selectedCount() < readyCount();
+  state.excluded.clear();
+  state.selected.clear();
+  refreshSelection();
+});
 episodePicker.addEventListener("change", () => {
   const id = episodePicker.value;
-  if (state.selected.has(id) && id !== state.active) void showEpisode(id);
+  const episode = state.selected.get(id) ?? state.episodes.find(item => item.id === id);
+  if (isSelected(episode) && id !== state.active?.id) activateEpisode(episode);
 });
 play.addEventListener("click", togglePlay);
 seek.addEventListener("input", () => seekTo(Number(seek.value)));
@@ -694,7 +1051,7 @@ for (const input of signalInputs) {
   });
 }
 document.addEventListener("keydown", event => {
-  if (!playback.data || event.altKey || event.ctrlKey || event.metaKey
+  if (!statisticsView.hidden || !playback.data || event.altKey || event.ctrlKey || event.metaKey
       || event.target.closest("button, input, select, a, textarea")) return;
   if (event.code === "Space") {
     event.preventDefault();

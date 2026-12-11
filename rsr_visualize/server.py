@@ -14,9 +14,11 @@ import shutil
 import sys
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from . import __version__
-from .datasets import ADAPTERS, Source, read_catalog
+from .datasets import ADAPTERS, MANIFEST_ERRORS, Source, read_catalog
+from .statistics import summarize_statistics
 from .video import VideoCache
 
 
@@ -26,8 +28,74 @@ ASSETS = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/charts.js": ("charts.js", "text/javascript; charset=utf-8"),
+    "/statistics.js": ("statistics.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
+
+
+PAGE_SIZE = 100
+MAX_PAGE_SIZE = 500
+CATALOG_CACHE_SIZE = 12
+CATALOG_CACHE_ROWS = 250_000
+EPISODE_CACHE_SIZE = 16
+
+
+def paginate(items, page, page_size=PAGE_SIZE):
+    total = len(items)
+    page = min(max(0, page), max(0, total - 1) // page_size)
+    start = page * page_size
+    return items[start:start + page_size], {"page": page, "pageSize": page_size, "total": total}
+
+
+class Catalog:
+    def __init__(self, sources, directory=None):
+        self.id = uuid4().hex
+        self.directory = directory
+        self.sources, self.entries = read_catalog(sources)
+        self.rows = list(self.entries.values())
+        self.source_names = {source["id"]: source["name"] for source in self.sources}
+        self.invalid = {}
+        self.lock = Lock()
+
+    def summary(self, entry):
+        summary = entry.summary
+        reason = self.invalid.get(summary["id"])
+        return summary if reason is None else {**summary, "status": "invalid", "reason": reason}
+
+    def describe(self):
+        with self.lock:
+            sources = [{**source} for source in self.sources]
+            sources_by_id = {source["id"]: source for source in sources}
+            for episode_id in self.invalid:
+                sources_by_id[self.entries[episode_id].summary["source"]]["ready"] -= 1
+            first = next((entry.summary for entry in self.rows
+                          if entry.summary["status"] == "ready" and entry.summary["id"] not in self.invalid),
+                         None)
+        return {
+            "catalog": self.id, "directory": self.directory,
+            "sources": sources, "firstReady": first, **self.page(0),
+        }
+
+    def page_rows(self, page, page_size, search):
+        rows = self.rows
+        term = search.strip().casefold()
+        if term:
+            rows = [entry for entry in rows if term in
+                    f"{self.source_names[entry.summary['source']]} {entry.summary['name']}".casefold()]
+        return paginate(rows, page, page_size)
+
+    def page(self, page, search="", page_size=PAGE_SIZE):
+        rows, bounds = self.page_rows(page, page_size, search)
+        return {**bounds, "episodes": [self.summary(entry) for entry in rows]}
+
+    def statistics(self, source, page=None, page_size=PAGE_SIZE, search=""):
+        rows = self.rows if page is None else self.page_rows(page, page_size, search)[0]
+        with self.lock:
+            invalid = self.invalid.copy()
+        return summarize_statistics(
+            entry.summary for entry in rows if entry.summary["status"] == "ready"
+            and (not source or entry.summary["source"] == source) and entry.summary["id"] not in invalid
+        )
 
 
 class Library:
@@ -36,49 +104,80 @@ class Library:
         self.format = format_name
         self.videos = VideoCache(cache)
         self.lock = Lock()
-        self.configured = {source: read_catalog([source]) for source in sources}
-        self.opened = OrderedDict()
+        self.scan_lock = Lock()
+        self.episode_locks = [Lock() for _ in range(16)]
+        self.catalogs = OrderedDict()
+        self.cached_rows = 0
+        self.details = OrderedDict()
+        self.configured_id = None
 
-    @staticmethod
-    def summarize(snapshots):
-        return {
-            "sources": [source for sources, _ in snapshots for source in sources],
-            "episodes": [episode.summary for _, episodes in snapshots for episode in episodes.values()],
-        }
+    def store_catalog(self, catalog):
+        with self.lock:
+            self.catalogs[catalog.id] = catalog
+            self.cached_rows += len(catalog.rows)
+            while len(self.catalogs) > CATALOG_CACHE_SIZE or (
+                len(self.catalogs) > 1 and self.cached_rows > CATALOG_CACHE_ROWS
+            ):
+                _, expired = self.catalogs.popitem(last=False)
+                self.cached_rows -= len(expired.rows)
+
+    def get_catalog(self, catalog_id):
+        with self.lock:
+            catalog = self.catalogs.get(catalog_id)
+            if catalog is not None:
+                self.catalogs.move_to_end(catalog_id)
+            return catalog
 
     def catalog(self, refresh):
-        with self.lock:
-            if refresh:
-                self.configured = {source: read_catalog([source]) for source in self.sources}
-            return self.summarize(self.configured.values())
+        with self.scan_lock:
+            catalog = None if refresh else self.get_catalog(self.configured_id)
+            if catalog is None:
+                catalog = Catalog(self.sources)
+                self.store_catalog(catalog)
+                self.configured_id = catalog.id
+        return catalog.describe()
 
     def open_directory(self, path):
         source = next((source for source in self.sources if source.path == path), None)
         source = source or Source(path.name or str(path), path, self.format)
-        snapshot = read_catalog([source])
-        if not snapshot[1]:
-            raise ValueError(snapshot[0][0].get("error", "目录没有可识别的 episode"))
-        with self.lock:
-            if source in self.configured:
-                self.configured[source] = snapshot
-            else:
-                self.opened[source] = snapshot
-                self.opened.move_to_end(source)
-                if len(self.opened) > 12:
-                    self.opened.popitem(last=False)
-        return {**self.summarize([snapshot]), "directory": str(path)}
+        with self.scan_lock:
+            catalog = Catalog([source], str(path))
+            if not catalog.entries:
+                raise ValueError(catalog.sources[0].get("error", "目录没有可识别的 episode"))
+            self.store_catalog(catalog)
+        return catalog.describe()
 
-    def episode(self, episode_id):
-        with self.lock:
-            for _, episodes in self.configured.values():
-                if episode_id in episodes:
-                    return episodes[episode_id]
-            for source in reversed(self.opened):
-                episodes = self.opened[source][1]
-                if episode_id in episodes:
-                    self.opened.move_to_end(source)
-                    return episodes[episode_id]
-        return None
+    def episode(self, episode_id, catalog_id):
+        if catalog_id:
+            catalog = self.get_catalog(catalog_id)
+        else:
+            with self.lock:
+                catalog = next((item for item in reversed(self.catalogs.values())
+                                if episode_id in item.entries), None)
+        entry = catalog.entries.get(episode_id) if catalog is not None else None
+        if entry is None:
+            return None, None, None
+        key = catalog.id, episode_id
+        with self.episode_locks[int(episode_id[0], 16)]:
+            summary = catalog.summary(entry)
+            if summary["status"] != "ready":
+                return catalog.id, None, summary
+            with self.lock:
+                detail = self.details.get(key)
+                if detail is not None:
+                    self.details.move_to_end(key)
+                    return catalog.id, detail, detail.summary
+            try:
+                detail = ADAPTERS[entry.format].read(entry.manifest, summary)
+            except MANIFEST_ERRORS as error:
+                with catalog.lock:
+                    catalog.invalid[episode_id] = str(error)
+                return catalog.id, None, catalog.summary(entry)
+            with self.lock:
+                self.details[key] = detail
+                if len(self.details) > EPISODE_CACHE_SIZE:
+                    self.details.popitem(last=False)
+            return catalog.id, detail, detail.summary
 
 
 def resolve_directory(value, browse=False):
@@ -92,15 +191,17 @@ def resolve_directory(value, browse=False):
     return path
 
 
-def list_directories(path):
+def list_directories(path, page=0, search=""):
+    term = search.strip().casefold()
+    with os.scandir(path) as entries:
+        names = sorted((entry.name for entry in entries if not entry.name.startswith(".")
+                        and (not term or term in entry.name.casefold()) and entry.is_dir()), key=str.casefold)
+    names, bounds = paginate(names, page)
     return {
+        **bounds,
         "path": str(path),
         "parent": str(path.parent) if path.parent != path else None,
-        "directories": [
-            {"name": entry.name, "path": str(entry)}
-            for entry in sorted(path.iterdir(), key=lambda entry: entry.name.casefold())
-            if not entry.name.startswith(".") and entry.is_dir()
-        ],
+        "directories": [{"name": name, "path": str(path / name)} for name in names],
     }
 
 
@@ -146,12 +247,18 @@ class Handler(BaseHTTPRequestHandler):
             value = payload.get("path") if isinstance(payload, dict) else None
             browse = route.endswith("/list")
             path = resolve_directory(value, browse)
-            result = list_directories(path) if browse else self.library.open_directory(path)
+            if browse:
+                search = payload.get("search", "")
+                if not isinstance(search, str):
+                    raise ValueError("子目录搜索条件无效")
+                result = list_directories(path, int(payload.get("page", 0)), search)
+            else:
+                result = self.library.open_directory(path)
         except FileNotFoundError:
             self.json_response({"error": "目录不存在，请检查路径"}, HTTPStatus.NOT_FOUND)
         except PermissionError:
             self.json_response({"error": "当前账户无法读取该目录"}, HTTPStatus.FORBIDDEN)
-        except (OSError, RuntimeError, ValueError) as error:
+        except (OSError, RuntimeError, TypeError, ValueError, OverflowError) as error:
             self.json_response({"error": str(error)}, HTTPStatus.BAD_REQUEST)
         else:
             self.json_response(result)
@@ -166,14 +273,48 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/catalog":
             self.json_response(self.library.catalog(query.get("refresh") == ["1"]))
             return
+        catalog_route = re.fullmatch(r"/api/catalog/([a-f0-9]{32})/(episodes|statistics)", url.path)
+        if catalog_route:
+            catalog_id, resource = catalog_route.groups()
+            catalog = self.library.get_catalog(catalog_id)
+            if catalog is None:
+                self.json_response({"error": "目录索引已过期，请刷新数据"}, HTTPStatus.NOT_FOUND)
+            elif resource == "episodes" and "ids" in query:
+                ids = query["ids"][0].split(",", PAGE_SIZE)
+                if len(ids) > PAGE_SIZE:
+                    self.json_response({"error": "查询的 Episode 数量过多"}, HTTPStatus.BAD_REQUEST)
+                else:
+                    self.json_response({"episodes": [catalog.summary(catalog.entries[episode_id])
+                                                     for episode_id in ids if episode_id in catalog.entries]})
+            else:
+                try:
+                    page = int(query.get("page", ["0"])[0])
+                    page_size = int(query.get("pageSize", [str(PAGE_SIZE)])[0])
+                    if not 1 <= page_size <= MAX_PAGE_SIZE:
+                        raise ValueError()
+                except ValueError:
+                    self.json_response({"error": f"页码无效或每页条数不在 1–{MAX_PAGE_SIZE} 范围内"},
+                                       HTTPStatus.BAD_REQUEST)
+                else:
+                    search = query.get("search", [""])[0]
+                    if resource == "statistics":
+                        source = query.get("source", [""])[0]
+                        self.json_response(catalog.statistics(source, page if "page" in query else None,
+                                                              page_size, search))
+                    else:
+                        self.json_response(catalog.page(page, search, page_size))
+            return
         match = re.fullmatch(r"/api/episodes/([a-f0-9]{20})(?:/cameras/(\d+)/(frame|video))?", url.path)
         if not match:
             self.json_response({"error": "页面不存在"}, HTTPStatus.NOT_FOUND)
             return
         episode_id, camera_id, operation = match.groups()
-        episode = self.library.episode(episode_id)
-        if episode is None or episode.summary["status"] != "ready":
-            self.json_response({"error": "Episode 当前不可用，请刷新数据目录"}, HTTPStatus.NOT_FOUND)
+        catalog_id, episode, summary = self.library.episode(episode_id, query.get("catalog", [None])[0])
+        if episode is None:
+            self.json_response({
+                "error": summary["reason"] if summary else "Episode 当前不可用，请刷新数据目录",
+                "episode": summary,
+            }, HTTPStatus.NOT_FOUND)
             return
         if operation is None:
             cameras = []
@@ -181,7 +322,8 @@ class Handler(BaseHTTPRequestHandler):
                 base = f"/api/episodes/{episode_id}/cameras/{index}"
                 cameras.append({
                     "name": camera.name, "frames": len(camera.images), "missing": camera.missing,
-                    "frameUrl": f"{base}/frame", "videoUrl": f"{base}/video",
+                    "frameUrl": f"{base}/frame?catalog={catalog_id}",
+                    "videoUrl": f"{base}/video?catalog={catalog_id}",
                 })
             self.json_response({
                 **episode.summary, "times": episode.times, "indices": episode.indices,
