@@ -8,9 +8,16 @@ const plannerXFields = [
 ];
 const plannerXKeys = new Set(plannerXFields.map(([field]) => field));
 const coordinateLabels = {table: "桌面 X", world: "USD 世界 X"};
+const rollingTitle = "滚瓶与进给";
+const lightingFields = [
+  ["lighting_scale", "L · 顶灯强度倍率", "×"],
+  ["light_tint", "LC · 补光色调"],
+  ...["R", "G", "B"].map((channel, index) =>
+    ["fill_color_rgb", `LC · 补光 ${channel}`, "0–1", index]),
+];
 
 const groups = [
-  ["滚瓶与进给", [
+  [rollingTitle, [
     ["angle_deg", "A · 瓶轴相对桌边角度", "°"],
     ["speed_m_s", "S · 起滚速度", "m/s"],
     ["position_m", "P · 桌宽方向偏移", "m"],
@@ -35,11 +42,8 @@ const groups = [
     ["robot_material", "MR · 机械臂外壳"],
     ["wrist_material", "MWR · 腕部外壳"],
     ["wall_material", "MW · 墙面材质"],
-    ["lighting_scale", "L · 顶灯强度倍率", "×"],
-    ["light_tint", "LC · 补光色调"],
-    ...["R", "G", "B"].map((channel, index) =>
-      ["fill_color_rgb", `LC · 补光 ${channel}`, "0–1", index]),
-  ]],
+    ...lightingFields,
+  ], ["照明", lightingFields]],
   ["跟抓位置读回 · 瓶心桌面 X", [
     ["readback.track_start_x_m", "开始跟随时的瓶心", "cm", null, 100],
     ["readback.track_full_x_m", "完全跟随时的瓶心", "cm", null, 100],
@@ -86,29 +90,52 @@ function formatted(value) {
     value.toExponential(4) : format.format(value);
 }
 
+function categoryName(field, value) {
+  const choices = labels[field] ?? {};
+  return Object.hasOwn(choices, value) ? choices[value] : value;
+}
+
 function displayRange(minimum, maximum) {
   if (minimum === maximum) return [formatted(minimum), ""];
   const short = [formatted(minimum), formatted(maximum)];
   return short[0] === short[1] ? [String(minimum), String(maximum)] : short;
 }
 
-function numericPlot({edges, counts}, scale) {
-  if (scale !== 1) edges = edges.map(value => value * scale);
-  const height = Math.max(...counts);
+function matchButton(className, label, count, select) {
+  const button = node("button", className);
+  button.type = "button";
+  button.disabled = !count;
+  button.title = `${label} · ${count} 条`;
+  button.setAttribute("aria-label", `筛选 ${button.title} Episode`);
+  button.addEventListener("click", select);
+  return button;
+}
+
+function numericChoices({edges, counts}, scale) {
+  return counts.map((count, bin) => {
+    const lower = edges[bin];
+    const upper = edges[bin + 1];
+    const includeUpper = bin === counts.length - 1;
+    const [start, end] = displayRange(lower * scale, upper * scale);
+    const label = end ? `[${start}, ${end}${includeUpper ? "]" : ")"}` : start;
+    return {label, count, match: {lower, upper, includeUpper}};
+  });
+}
+
+function numericPlot(edges, choices, scale, select) {
+  const height = Math.max(...choices.map(choice => choice.count));
   const bars = node("ul", "histogram-bars");
   bars.setAttribute("aria-label", "区间与 Episode 数");
-  for (const [bin, count] of counts.entries()) {
-    const [start, end] = displayRange(edges[bin], edges[bin + 1]);
-    const interval = end ? `[${start}, ${end}${bin === counts.length - 1 ? "]" : ")"}` : start;
+  for (const choice of choices) {
+    const {label, count} = choice;
     const bar = node("li", "histogram-bin");
-    bar.title = `${interval} · ${count} 条`;
-    bar.style.setProperty("--bin-height", `${count / height * 100}%`);
-    bar.append(node("span", "sr-only", bar.title), node("span", "histogram-count", String(count)));
-    bar.lastChild.setAttribute("aria-hidden", "true");
-    bar.append(node("div", "histogram-fill"));
+    const button = matchButton("histogram-button", label, count, () => select(choice));
+    button.style.setProperty("--bin-height", `${count / height * 100}%`);
+    button.append(node("span", "histogram-count", String(count)), node("span", "histogram-fill"));
+    bar.append(button);
     bars.append(bar);
   }
-  const [start, end] = displayRange(edges[0], edges.at(-1));
+  const [start, end] = displayRange(edges[0] * scale, edges.at(-1) * scale);
   const axis = node("div", "histogram-axis");
   axis.append(node("span", "", start), node("span", "", end));
   const plot = node("div", "histogram");
@@ -116,38 +143,112 @@ function numericPlot({edges, counts}, scale) {
   return plot;
 }
 
-function categoryPlot({rows, other, otherCategories}, field) {
-  const peak = Math.max(rows[0][1], other);
+function categoryChoices({rows, other, otherCategories}, field) {
+  const choices = rows.map(([value, count]) => ({label: categoryName(field, value), count, match: {value}}));
+  if (other) choices.push({
+    label: `其他（${otherCategories} 类）`,
+    count: other,
+    match: {excludedValues: rows.map(([value]) => value)},
+  });
+  return choices;
+}
+
+function categoryPlot(choices, select) {
+  const peak = Math.max(...choices.map(choice => choice.count));
   const plot = node("ul", "category-bars");
   plot.setAttribute("aria-label", "类别与 Episode 数");
-  if (other) rows = [...rows, [null, other]];
-  for (const [value, count] of rows) {
+  for (const choice of choices) {
+    const {label, count} = choice;
     const row = node("li", "category-row");
-    const name = value === null ? `其他（${otherCategories} 类）` :
-      (Object.hasOwn(labels[field], value) ? labels[field][value] : value);
-    const track = node("div", "category-track");
+    const button = matchButton("category-button", label, count, () => select(choice));
+    const track = node("span", "category-track");
     track.setAttribute("aria-hidden", "true");
-    const fill = node("div", "category-fill");
+    const fill = node("span", "category-fill");
     fill.style.width = `${count / peak * 100}%`;
     track.append(fill);
-    row.title = `${value ?? name} · ${count} 条`;
-    row.append(node("span", "category-label", name), track, node("span", "category-count", String(count)));
+    button.append(node("span", "category-label", label), track, node("span", "category-count", String(count)));
+    row.append(button);
     plot.append(row);
   }
   return plot;
 }
 
-function distribution({distributions, total}, [field, title, unit, component, scale = 1]) {
-  const entry = distributions[component == null ? field : `${field}.${component}`];
+function distribution({distributions, total}, [field, title, unit, component, scale = 1], onSelect, variables) {
+  const key = component == null ? field : `${field}.${component}`;
+  const entry = distributions[key];
   if (!entry) return null;
   const card = node("article", "stats-card");
   card.dataset.variable = field;
   if (component != null) card.dataset.component = component;
   const header = node("div", "stats-card-header");
-  header.append(node("h3", "", unit ? `${title}（${unit}）` : title),
+  const heading = unit ? `${title}（${unit}）` : title;
+  header.append(node("h3", "", heading),
     node("span", "stats-coverage", `${entry.count} / ${total} 条`));
-  card.append(header, unit ? numericPlot(entry, scale) : categoryPlot(entry, field));
+  const choices = unit ? numericChoices(entry, scale) : categoryChoices(entry, field);
+  const select = ({match, label}) => onSelect({field: key, ...match}, `${heading} · ${label}`);
+  variables.push({key, heading, choices: choices.filter(choice => choice.count), select});
+  card.append(header, unit ? numericPlot(entry.edges, choices, scale, select) : categoryPlot(choices, select));
   return card;
+}
+
+function* episodeSamples(episode) {
+  const fields = episode.episodeVariables ?? {};
+  const frame = episode.episodeCoordinateFrame === undefined || episode.episodeCoordinateFrame === "usd_world" ?
+    "world" : episode.episodeCoordinateFrame;
+  if (frame === "table" && Number.isFinite(fields.close_x_m) && Number.isFinite(fields.descent_start_x_m)) {
+    yield ["descent_to_close_gap_m.table", fields.close_x_m - fields.descent_start_x_m];
+  }
+  for (const [field, value] of Object.entries(fields)) {
+    let key = field;
+    if (plannerXKeys.has(field)) {
+      if (!Object.hasOwn(coordinateLabels, frame)) continue;
+      key = `${field}.${frame}`;
+    }
+    if (Array.isArray(value)) {
+      for (const [index, item] of value.entries()) yield [`${key}.${index}`, item];
+    } else {
+      yield [key, value];
+    }
+  }
+  for (const [field, value] of Object.entries(episode.episodeReadbacks ?? {})) {
+    if (Number.isFinite(value)) yield [`readback.${field}`, value];
+  }
+}
+
+export function episodeParameterGroups(episode) {
+  const samples = new Map(episodeSamples(episode));
+  const result = [];
+  for (const [chartTitle, chartFields, display] of groups) {
+    const [title, fields] = display ?? [chartTitle, chartFields];
+    const items = [];
+    for (const [field, name, unit, component, scale = 1] of fields) {
+      const value = samples.get(component == null ? field : `${field}.${component}`);
+      const label = name.replace(/^[A-Z]+ · /, "");
+      if (unit && Number.isFinite(value) && Number.isFinite(value * scale)) {
+        const suffix = unit === "0–1" ? "" : ` ${unit}`;
+        items.push([label, formatted(value * scale) + suffix]);
+      } else if (!unit && typeof value === "string") {
+        items.push([label, categoryName(field, value)]);
+      }
+    }
+    if (chartTitle === rollingTitle && episode.bottleInitialPosition) {
+      const {frame, coordinates} = episode.bottleInitialPosition;
+      const axes = frame === "table" ? "桌面 XY" : "USD 世界 XYZ";
+      items.splice(2, 0, [`瓶心初始位置（${axes}）`, `(${coordinates.map(formatted).join(", ")}) m`]);
+    }
+    if (items.length) result.push({title, items});
+  }
+  return result;
+}
+
+export function episodeMatches(episode, {field, value, excludedValues, lower, upper, includeUpper}) {
+  for (const [key, sample] of episodeSamples(episode)) {
+    if (key !== field) continue;
+    if (excludedValues) return typeof sample === "string" && !excludedValues.includes(sample);
+    if (value !== undefined) return sample === value;
+    return Number.isFinite(sample) && lower <= sample && (sample < upper || includeUpper && sample === upper);
+  }
+  return false;
 }
 
 export function summarizeStatistics(episodes) {
@@ -163,26 +264,9 @@ export function summarizeStatistics(episodes) {
   for (const episode of episodes) {
     if (episode.status !== "ready") continue;
     total++;
-    const fields = episode.episodeVariables ?? {};
-    const variables = Object.entries(fields);
-    if (variables.length) labeled++;
-    const frame = episode.episodeCoordinateFrame === undefined || episode.episodeCoordinateFrame === "usd_world" ?
-      "world" : episode.episodeCoordinateFrame;
-    if (frame === "table" && Number.isFinite(fields.close_x_m) && Number.isFinite(fields.descent_start_x_m)) {
-      addSample("descent_to_close_gap_m.table", fields.close_x_m - fields.descent_start_x_m);
-    }
-    for (const [field, value] of variables) {
-      let distributionKey = field;
-      if (plannerXKeys.has(field)) {
-        if (!Object.hasOwn(coordinateLabels, frame)) continue;
-        distributionKey = `${field}.${frame}`;
-      }
-      if (Array.isArray(value)) value.forEach((item, index) => addSample(`${distributionKey}.${index}`, item));
-      else addSample(distributionKey, value);
-    }
-    const readbacks = Object.entries(episode.episodeReadbacks ?? {}).filter(([, value]) => Number.isFinite(value));
-    if (readbacks.length) measured++;
-    for (const [field, value] of readbacks) addSample(`readback.${field}`, value);
+    if (Object.keys(episode.episodeVariables ?? {}).length) labeled++;
+    if (Object.values(episode.episodeReadbacks ?? {}).some(Number.isFinite)) measured++;
+    for (const [field, value] of episodeSamples(episode)) addSample(field, value);
   }
   const distributions = Object.create(null);
   for (const [field, values] of samples) {
@@ -213,19 +297,22 @@ export function summarizeStatistics(episodes) {
   return {total, labeled, measured, distributions};
 }
 
-export function renderStatistics(view, result, scope) {
+export function renderStatistics(view, result, scope, onSelect) {
   const {labeled, measured, total, distributions} = result;
   const readbackCoverage = measured ? ` · ${measured} / ${total} 条有跟抓读回` : "";
   view.querySelector("#statistics-summary").textContent = `${scope} · ${labeled} / ${total} 条有采样记录${readbackCoverage}`;
   const charts = view.querySelector("#statistics-charts");
   charts.replaceChildren();
-  if (!Object.keys(distributions).length) {
+  const hasDistributions = Object.keys(distributions).length > 0;
+  view.querySelector("#statistics-hint").hidden = !hasDistributions;
+  if (!hasDistributions) {
     charts.append(node("div", "empty chart-empty", total ?
       "所选数据源的 Episode 没有采样变量记录。" : "所选数据源暂无可读取的 Episode。"));
-    return;
+    return [];
   }
+  const variables = [];
   for (const [title, fields] of groups) {
-    const cards = fields.map(field => distribution(result, field)).filter(Boolean);
+    const cards = fields.map(field => distribution(result, field, onSelect, variables)).filter(Boolean);
     if (!cards.length) continue;
     const section = node("section", "section stats-section");
     const grid = node("div", "stats-grid");
@@ -233,4 +320,5 @@ export function renderStatistics(view, result, scope) {
     section.append(node("h2", "", title), grid);
     charts.append(section);
   }
+  return variables;
 }

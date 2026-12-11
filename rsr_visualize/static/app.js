@@ -1,11 +1,12 @@
 import {Charts, closestFrame, frameAt, node} from "./charts.js";
-import {renderStatistics, summarizeStatistics} from "./statistics.js";
+import {episodeMatches, episodeParameterGroups, renderStatistics, summarizeStatistics} from "./statistics.js";
 
 const $ = selector => document.querySelector(selector);
 const shapes = {
   refresh: '<path d="M20 7v5h-5M4 17v-5h5M6.1 7.5A7 7 0 0 1 18.8 8l1.2 4M4 12l1.2 4a7 7 0 0 0 12.7.5"/>',
   search: '<circle cx="10.8" cy="10.8" r="5.7"/><path d="m15 15 4.2 4.2"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  filter: '<path d="M4 6h16l-6 7v5l-4 2v-7Z"/>',
   clock: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.6 1.5"/>',
   video: '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/>',
   activity: '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
@@ -40,6 +41,7 @@ const state = {
   page: 0,
   pageSize: defaultPageSize,
   pageSearch: "",
+  statisticsFilter: null,
   invalid: new Map(),
   firstReady: null,
   selected: new Map(),
@@ -62,6 +64,14 @@ const play = $("#play");
 const transport = $("#transport");
 const player = $("#cameras");
 const episodePicker = $("#playback-episode");
+const episodeParameters = $("#episode-parameters");
+const statisticsFilter = $("#statistics-filter");
+const filterButton = $("#choose-statistics-filter");
+const filterOptions = $("#statistics-filter-options");
+const filterField = $("#statistics-filter-field");
+const filterValue = $("#statistics-filter-value");
+const filterApply = $("#apply-statistics-filter");
+const filterStatus = $("#statistics-filter-status");
 const refreshButton = $("#refresh");
 const directoryButton = $("#choose-directory");
 const directoryDialog = $("#directory-dialog");
@@ -91,6 +101,8 @@ let directoryAction = null;
 let browseAction = null;
 let episodePageAction = null;
 let statisticsAction = null;
+let statisticsMatchAction = null;
+let statisticsVariables = new Map();
 let searchTimer;
 let directorySearchTimer;
 let browsedPath = null;
@@ -139,16 +151,19 @@ function slicePage(items, page, pageSize) {
   return {items: items.slice(start, start + pageSize), page, pageSize, total};
 }
 
-function episodePage(catalogId, legacy, sources, page, pageSize, search, signal) {
-  if (!legacy) {
-    const query = new URLSearchParams({page, pageSize, search});
-    return api(`/api/catalog/${catalogId}/episodes?${query}`, {signal});
-  }
+function localEpisodePage(episodes, sources, page, pageSize, search) {
   const names = new Map(sources.map(source => [source.id, source.name]));
   const term = search.trim().toLowerCase();
-  const rows = term ? legacy.filter(episode => `${names.get(episode.source)} ${episode.name}`.toLowerCase().includes(term)) : legacy;
+  const rows = term ? episodes.filter(episode =>
+    `${names.get(episode.source)} ${episode.name}`.toLowerCase().includes(term)) : episodes;
   const {items, ...bounds} = slicePage(rows, page, pageSize);
   return {...bounds, episodes: items};
+}
+
+function episodePage(catalogId, local, sources, page, pageSize, search, signal) {
+  if (local) return localEpisodePage(local, sources, page, pageSize, search);
+  const query = new URLSearchParams({page, pageSize, search});
+  return api(`/api/catalog/${catalogId}/episodes?${query}`, {signal});
 }
 
 function episodeData(id) {
@@ -167,6 +182,12 @@ function episodeData(id) {
         state.selected.delete(id);
         state.excluded.delete(id);
         state.episodes = state.episodes.map(episode => episode.id === id ? error.episode : episode);
+        const filter = state.statisticsFilter;
+        if (filter?.episodes.some(episode => episode.id === id)) {
+          filter.episodes = filter.episodes.filter(episode => episode.id !== id);
+          showEpisodePage(localEpisodePage(filter.episodes, state.sources, state.page, state.pageSize,
+            state.pageSearch), state.pageSearch);
+        }
         renderSelection();
         if (!statisticsView.hidden) void drawStatistics();
       }
@@ -214,14 +235,22 @@ function showView(active) {
   if (!statisticsView.hidden) {
     pause();
     void drawStatistics();
+  } else {
+    statisticsMatchAction?.abort();
+    toggleFilterOptions(false);
   }
   void drawComparison();
 }
 
 async function drawStatistics() {
   statisticsAction?.abort();
+  statisticsMatchAction?.abort();
   const summary = $("#statistics-summary");
-  $("#statistics-charts").replaceChildren();
+  const statisticsCharts = $("#statistics-charts");
+  const restoreFocus = statisticsCharts.contains(document.activeElement);
+  statisticsCharts.replaceChildren();
+  $("#statistics-hint").hidden = true;
+  filterField.disabled = filterValue.disabled = filterApply.disabled = true;
   summary.textContent = "正在统计采集变量…";
   if (!state.catalog && !state.legacyEpisodes) return;
   const action = new AbortController();
@@ -229,33 +258,118 @@ async function drawStatistics() {
   const source = statisticsSource.value;
   const currentPage = statisticsScope.value === "page";
   const scope = currentPage ? `本页（第 ${state.page + 1} 页）` : "全部";
+  const filter = state.statisticsFilter;
+  const local = currentPage ? state.episodes : filter?.episodes ?? state.legacyEpisodes;
+  const inScope = episode => episode.status === "ready" && (!source || episode.source === source) &&
+    !state.invalid.has(episode.id);
+  const rows = local?.filter(inScope);
+  const catalogId = state.catalog;
   try {
-    if (state.legacyEpisodes) {
-      const rows = currentPage ? state.episodes : state.legacyEpisodes;
-      const result = summarizeStatistics(rows.filter(episode => (!source || episode.source === source) && !state.invalid.has(episode.id)));
-      renderStatistics(statisticsView, result, scope);
+    const query = new URLSearchParams({source});
+    const result = rows ? summarizeStatistics(rows) :
+      await api(`/api/catalog/${catalogId}/statistics?${query}`, {signal: action.signal});
+    if (action.signal.aborted) return;
+    const variables = renderStatistics(statisticsView, result, filter ? `筛选结果 · ${scope}` : scope, (match, label) => {
+      if (action.signal.aborted) return;
+      const matches = episode => inScope(episode) && episodeMatches(episode, match);
+      void applyStatisticsFilter(label, signal => rows ? rows.filter(matches) : catalogMatches(catalogId, matches, signal));
+    });
+    updateFilterOptions(variables);
+    if (restoreFocus) summary.focus({preventScroll: true});
+  } catch (error) {
+    if (!action.signal.aborted) {
+      summary.textContent = error.message;
+      updateFilterOptions([]);
+    }
+  }
+}
+
+async function catalogMatches(catalogId, matches, signal) {
+  const pageSize = Number(pageSizeInput.max);
+  const episodes = [];
+  let result;
+  for (let page = 0; !result || page * pageSize < result.total; page++) {
+    result = await episodePage(catalogId, null, [], page, pageSize, "", signal);
+    episodes.push(...result.episodes.filter(matches));
+  }
+  return episodes;
+}
+
+function toggleFilterOptions(expanded) {
+  filterOptions.hidden = !expanded;
+  filterButton.setAttribute("aria-expanded", expanded);
+}
+
+function updateFilterValues() {
+  const variable = statisticsVariables.get(filterField.value);
+  const choices = variable?.choices ?? [];
+  filterValue.replaceChildren(...choices.map(({label, count}, index) => new Option(`${label} · ${count} 条`, index)));
+  filterValue.disabled = !choices.length;
+  filterApply.disabled = !choices.length;
+}
+
+function updateFilterOptions(variables) {
+  const previous = filterField.value;
+  statisticsVariables = new Map(variables.map(variable => [variable.key, variable]));
+  filterField.replaceChildren(...variables.map(({key, heading}) => new Option(heading, key)));
+  if (statisticsVariables.has(previous)) filterField.value = previous;
+  filterField.disabled = !variables.length;
+  updateFilterValues();
+}
+
+async function applyStatisticsFilter(label, loadMatches) {
+  statisticsMatchAction?.abort();
+  const action = new AbortController();
+  statisticsMatchAction = action;
+  filterApply.disabled = true;
+  filterStatus.textContent = "正在筛选 Episode…";
+  report("");
+  try {
+    const matches = await loadMatches(action.signal);
+    if (action.signal.aborted) return;
+    const episodes = matches.filter(episode => !state.invalid.has(episode.id));
+    const first = episodes[0];
+    if (!first) {
+      report("该区间或类别已没有可查看的 Episode。");
       return;
     }
-    const query = new URLSearchParams({source});
-    if (currentPage) {
-      query.set("page", state.page);
-      query.set("pageSize", state.pageSize);
-      query.set("search", state.pageSearch);
-    }
-    const result = await api(`/api/catalog/${state.catalog}/statistics?${query}`, {signal: action.signal});
-    if (!action.signal.aborted) renderStatistics(statisticsView, result, scope);
+    episodePageAction?.abort();
+    catalog.removeAttribute("aria-busy");
+    clearTimeout(searchTimer);
+    search.value = "";
+    const labels = [...new Set([...(state.statisticsFilter?.labels ?? []), label])];
+    state.statisticsFilter = {labels, episodes};
+    const selected = episodes.filter(isSelected);
+    const active = selected.find(episode => episode.id === state.active?.id) ?? selected[0] ?? first;
+    state.allSelected = false;
+    state.excluded.clear();
+    state.selected = new Map((selected.length ? selected : [active]).map(episode => [episode.id, episode]));
+    showEpisodePage(localEpisodePage(episodes, state.sources, 0, state.pageSize, ""), "");
+    if (active.id !== state.active?.id) playback.time = 0;
+    refreshSelection(active);
+    void drawStatistics();
   } catch (error) {
-    if (!action.signal.aborted) summary.textContent = error.message;
+    if (!action.signal.aborted) report(error.message);
+  } finally {
+    if (statisticsMatchAction === action) {
+      filterStatus.textContent = "";
+      if (!action.signal.aborted) filterApply.disabled = filterValue.disabled;
+    }
   }
 }
 
 function renderCatalog() {
   const focus = document.activeElement?.dataset.episodeControl;
   const term = state.pageSearch.trim();
+  const filter = state.statisticsFilter;
+  filterButton.disabled = !state.sources.length;
+  statisticsFilter.hidden = !filter;
+  if (filter) $("#statistics-filter-label").textContent =
+    [`筛选结果 · ${filter.episodes.length} 条`, ...filter.labels].join("\n");
   catalog.replaceChildren();
   for (const source of state.sources) {
     const episodes = state.episodes.filter(episode => episode.source === source.id);
-    if (!episodes.length && (term || !source.error)) continue;
+    if (!episodes.length && (filter || term || !source.error)) continue;
     const group = node("section", "source-group");
     const heading = node("h3", "source-head");
     heading.title = source.path;
@@ -288,6 +402,10 @@ function renderCatalog() {
         open.addEventListener("click", () => {
           if (!checked) setComparison(episode, true, true);
           else if (!active) activateEpisode(episode);
+          if (filter && !statisticsView.hidden) {
+            showView(tabs[0]);
+            tabs[0].focus();
+          }
         });
         row.append(box, open);
       } else {
@@ -300,8 +418,8 @@ function renderCatalog() {
     }
     catalog.append(group);
   }
-  if (!state.sources.length || (term && !state.episodes.length)) {
-    catalog.append(node("p", "muted", term ? "未找到匹配的 Episode。" : "点「切换目录」打开数据。"));
+  if (!state.sources.length || ((term || filter) && !state.episodes.length)) {
+    catalog.append(node("p", "muted", term || filter ? "未找到匹配的 Episode。" : "点「切换目录」打开数据。"));
   }
   if (focus) catalog.querySelector(`[data-episode-control="${focus}"]`)?.focus({preventScroll: true});
   const ready = readyCount();
@@ -312,8 +430,9 @@ function renderCatalog() {
   const page = readyEpisodesOnPage();
   selectPage.disabled = !page.length;
   selectPage.textContent = page.length && page.every(isSelected) ? "取消本页" : "全选本页";
-  selectAll.disabled = ready === 0;
-  selectAll.textContent = ready && selected === ready ? "取消全选" : "全选全部";
+  const available = filter?.episodes.length ?? ready;
+  selectAll.disabled = available === 0;
+  selectAll.textContent = available && selected === available ? "取消全选" : filter ? "全选筛选结果" : "全选全部";
 }
 
 function showEpisodePage(result, term) {
@@ -326,7 +445,7 @@ function showEpisodePage(result, term) {
   catalog.scrollTop = 0;
 }
 
-async function loadEpisodePage(page = 0, pageSize = state.pageSize) {
+async function loadEpisodePage(page = 0, pageSize = state.pageSize, filter = state.statisticsFilter) {
   clearTimeout(searchTimer);
   if (!state.catalog && !state.legacyEpisodes) return;
   episodePageAction?.abort();
@@ -335,12 +454,15 @@ async function loadEpisodePage(page = 0, pageSize = state.pageSize) {
   const term = search.value;
   catalog.setAttribute("aria-busy", "true");
   try {
-    const result = await episodePage(state.catalog, state.legacyEpisodes, state.sources, page, pageSize, term, action.signal);
+    const local = filter?.episodes ?? state.legacyEpisodes;
+    const result = await episodePage(state.catalog, local, state.sources, page, pageSize, term, action.signal);
     if (!action.signal.aborted && term === search.value) {
+      const filterChanged = state.statisticsFilter !== filter;
+      state.statisticsFilter = filter;
       showEpisodePage(result, term);
       if (state.allSelected || state.selected.size > comparisonLimit) refreshSelection();
       else renderSelection();
-      if (!statisticsView.hidden && statisticsScope.value === "page") void drawStatistics();
+      if (!statisticsView.hidden && (filterChanged || statisticsScope.value === "page")) void drawStatistics();
     }
   } catch (error) {
     if (!action.signal.aborted) report(error.message);
@@ -583,6 +705,7 @@ async function showEpisode(summary) {
   transport.hidden = true;
   charts.setTime(null);
   $("#dataset-meta").hidden = true;
+  renderEpisodeParameters();
   $("#task").textContent = id ? "正在读取 Episode…" : "选择 Episode 查看相机画面和关节轨迹。";
   $("#task").title = "";
   const idle = selectedCount() ? "在左栏点选一条已选 Episode 查看回放" : "勾选 Episode 查看相机画面";
@@ -594,6 +717,7 @@ async function showEpisode(summary) {
     const {label} = decorate(episode);
     $("#task").textContent = episode.task?.goal || episode.task?.desc || label;
     $("#task").title = [episode.task?.desc, episode.task?.steps].filter(Boolean).join("\n");
+    renderEpisodeParameters(episode);
     $("#dataset-meta").replaceChildren(...[`${episode.frameCount} 帧`, `${episode.fps} FPS`,
       `${episode.cameraCount} 路相机`].map(text => node("span", "", text)));
     $("#dataset-meta").hidden = false;
@@ -614,6 +738,22 @@ async function showEpisode(summary) {
     $("#task").textContent = "Episode 读取失败";
     player.replaceChildren(node("div", "empty camera-empty", "刷新数据后可重新尝试。"));
   }
+}
+
+function renderEpisodeParameters(episode) {
+  const groups = episode ? episodeParameterGroups(episode) : [];
+  episodeParameters.replaceChildren(...groups.map(({title, items}) => {
+    const group = node("div", "parameter-group");
+    const list = node("dl");
+    for (const [label, value] of items) {
+      const item = node("div");
+      item.append(node("dt", "", label), node("dd", "", value));
+      list.append(item);
+    }
+    group.append(node("h2", "", title), list);
+    return group;
+  }));
+  episodeParameters.hidden = !groups.length;
 }
 
 function waitForVideo(item) {
@@ -889,12 +1029,13 @@ async function applyCatalog(result, keepSelection) {
   const activeId = retain ? state.active?.id : null;
   const ids = retain ? [...(allSelected ? state.excluded : state.selected.keys())] : [];
   const term = keepSelection ? search.value : "";
-  const page = keepSelection ? state.page : 0;
+  const page = keepSelection && !state.statisticsFilter ? state.page : 0;
   const lookupIds = activeId && !ids.includes(activeId) ? [...ids, activeId] : ids;
   episodePageAction?.abort();
   catalog.removeAttribute("aria-busy");
   clearTimeout(searchTimer);
   statisticsAction?.abort();
+  statisticsMatchAction?.abort();
   const [pageResult, retained] = await Promise.all([
     legacy || page || term || state.pageSize !== result.pageSize ?
       episodePage(result.catalog, legacy, result.sources, page, state.pageSize, term) : result,
@@ -903,6 +1044,7 @@ async function applyCatalog(result, keepSelection) {
   requests = new Map();
   state.catalog = result.catalog ?? null;
   state.legacyEpisodes = legacy;
+  state.statisticsFilter = null;
   state.invalid.clear();
   state.sources = result.sources;
   state.firstReady = first;
@@ -969,6 +1111,23 @@ for (const [index, tab] of tabs.entries()) {
 }
 statisticsSource.addEventListener("change", () => void drawStatistics());
 statisticsScope.addEventListener("change", () => void drawStatistics());
+filterButton.addEventListener("click", () => {
+  const expanded = filterOptions.hidden;
+  toggleFilterOptions(expanded);
+  if (expanded && statisticsView.hidden) showView(tabs[1]);
+});
+filterField.addEventListener("change", updateFilterValues);
+filterOptions.addEventListener("submit", event => {
+  event.preventDefault();
+  const variable = statisticsVariables.get(filterField.value);
+  const choice = variable?.choices[filterValue.value];
+  if (choice && !filterApply.disabled) variable.select(choice);
+});
+$("#clear-statistics-filter").addEventListener("click", () => {
+  statisticsMatchAction?.abort();
+  report("");
+  void loadEpisodePage(0, state.pageSize, null);
+});
 directoryButton.addEventListener("click", showDirectoryDialog);
 $("#close-directory").addEventListener("click", () => {
   directoryAction?.abort();
@@ -1015,6 +1174,13 @@ selectPage.addEventListener("click", () => {
   refreshSelection();
 });
 selectAll.addEventListener("click", () => {
+  if (state.statisticsFilter) {
+    const {episodes} = state.statisticsFilter;
+    state.selected = selectedCount() < episodes.length ?
+      new Map(episodes.map(episode => [episode.id, episode])) : new Map();
+    refreshSelection();
+    return;
+  }
   state.allSelected = selectedCount() < readyCount();
   state.excluded.clear();
   state.selected.clear();

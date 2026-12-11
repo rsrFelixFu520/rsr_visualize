@@ -246,6 +246,21 @@ def read_table_readbacks(table_frame):
     return readbacks
 
 
+def read_bottle_initial_position(info):
+    parameters = object_or_empty(info.get("episode_parameters"))
+    table = object_or_empty(parameters.get("table_frame"))
+    physics = object_or_empty(parameters.get("physics_readback"))
+    for frame, values, length in (
+        ("table", table.get("bottle_initial_center_xy_m"), 2),
+        ("world", physics.get("bottle_initial_center_xyz_m"), 3),
+    ):
+        if isinstance(values, list) and len(values) == length:
+            coordinates = [finite_metadata_number(value) for value in values]
+            if all(value is not None for value in coordinates):
+                return {"frame": frame, "coordinates": coordinates}
+    return None
+
+
 def frame_rate(info):
     fps = number(info.get("fps"))
     if fps is None or fps <= 0:
@@ -375,6 +390,7 @@ def read_custom01(manifest, summary):
             "frameCount": len(frames),
             "duration": times[-1],
             "cameraCount": len(cameras),
+            "bottleInitialPosition": read_bottle_initial_position(info),
         },
         times, indices, series, cameras, task, clock,
     )

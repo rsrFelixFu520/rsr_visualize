@@ -31,9 +31,23 @@
           <h2>Episode</h2>
           <button id="choose-directory" type="button" class="button secondary" data-icon="folder" disabled>切换目录</button>
         </div>
-        <label class="search" data-icon="search">
-          <input id="search" type="search" placeholder="搜索 Episode" aria-label="搜索 Episode 或数据集" autocomplete="off">
-        </label>
+        <div class="episode-search">
+          <label class="search" data-icon="search">
+            <input id="search" type="search" placeholder="搜索 Episode" aria-label="搜索 Episode 或数据集" autocomplete="off">
+          </label>
+          <button id="choose-statistics-filter" type="button" class="button secondary" data-icon="filter"
+            aria-expanded="false" aria-controls="statistics-filter-options" disabled>筛选</button>
+        </div>
+      </div>
+      <form id="statistics-filter-options" class="statistics-filter filter-options" hidden>
+        <label>采集变量<select id="statistics-filter-field" disabled></select></label>
+        <label>区间或类别<select id="statistics-filter-value" disabled></select></label>
+        <button id="apply-statistics-filter" type="submit" class="button secondary" disabled>应用筛选</button>
+      </form>
+      <p id="statistics-filter-status" class="filter-status" role="status"></p>
+      <div id="statistics-filter" class="statistics-filter" hidden>
+        <p id="statistics-filter-label" role="status"></p>
+        <button id="clear-statistics-filter" type="button" class="button secondary">清除筛选</button>
       </div>
       <div class="selection-actions">
         <button id="select-page" type="button" class="button secondary" disabled>全选本页</button>
@@ -68,12 +82,13 @@
         <button id="statistics-tab" type="button" role="tab" aria-selected="false" aria-controls="statistics-view" tabindex="-1">统计</button>
       </div>
       <div id="display-view" role="tabpanel" aria-labelledby="display-tab" tabindex="0">
-      <div class="page-header">
+      <div class="page-header display-header">
         <div>
           <h1>轨迹对比</h1>
           <p id="task">选择 Episode 查看相机画面和关节轨迹。</p>
         </div>
         <div id="dataset-meta" class="dataset-meta" hidden></div>
+        <div id="episode-parameters" class="episode-parameters" role="region" aria-label="Episode 采集参数与读回" hidden></div>
       </div>
 
       <section aria-labelledby="playback-title" class="section playback">
@@ -135,7 +150,8 @@
         <div class="page-header stats-header">
           <div>
             <h1>采集变量分布</h1>
-            <p id="statistics-summary" role="status"></p>
+            <p id="statistics-summary" role="status" tabindex="-1"></p>
+            <p id="statistics-hint" hidden>点击图表区间或类别筛选 Episode，并重新统计。</p>
           </div>
           <div class="stats-controls">
             <label class="stats-source">
