@@ -17,9 +17,10 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from . import __version__
-from .datasets import ADAPTERS, MANIFEST_ERRORS, Source, read_catalog
+from .catalog import ADAPTERS, read_catalog
+from .datasets import MANIFEST_ERRORS, Source
 from .statistics import summarize_statistics
-from .video import VideoCache
+from .video import VideoCache, extract_frame
 
 
 STATIC = Path(__file__).with_name("static")
@@ -99,7 +100,7 @@ class Catalog:
 
 
 class Library:
-    def __init__(self, sources, cache, format_name="custom01"):
+    def __init__(self, sources, cache, format_name="auto"):
         self.sources = sources
         self.format = format_name
         self.videos = VideoCache(cache)
@@ -168,7 +169,7 @@ class Library:
                     self.details.move_to_end(key)
                     return catalog.id, detail, detail.summary
             try:
-                detail = ADAPTERS[entry.format].read(entry.manifest, summary)
+                detail = entry.read(summary)
             except MANIFEST_ERRORS as error:
                 with catalog.lock:
                     catalog.invalid[episode_id] = str(error)
@@ -321,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
             for index, camera in enumerate(episode.cameras):
                 base = f"/api/episodes/{episode_id}/cameras/{index}"
                 cameras.append({
-                    "name": camera.name, "frames": len(camera.images), "missing": camera.missing,
+                    "name": camera.name, "frames": camera.frame_count, "missing": camera.missing,
                     "frameUrl": f"{base}/frame?catalog={catalog_id}",
                     "videoUrl": f"{base}/video?catalog={catalog_id}",
                 })
@@ -343,22 +344,35 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.json_response({"error": "无效帧索引"}, HTTPStatus.BAD_REQUEST)
                 return
-            image = bisect_right(camera.times, episode.times[tick] + 1e-5) - 1
-            self.file_response(camera.images[max(0, image)], "image/jpeg")
+            if camera.video:
+                try:
+                    image = extract_frame(camera.video, episode.times[tick])
+                except (OSError, RuntimeError) as error:
+                    self.log_error("Frame extraction failed for %s: %s", camera.name, error)
+                    self.json_response({"error": "视频帧读取失败，请检查 FFmpeg 和相机视频"},
+                                       HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
+                self.bytes_response(image, "image/jpeg", HTTPStatus.OK)
+            else:
+                image = bisect_right(camera.times, episode.times[tick] + 1e-5) - 1
+                self.file_response(camera.images[max(0, image)], "image/jpeg")
         else:
             try:
                 video = self.library.videos.get(camera, episode.summary["fps"], episode.summary["duration"])
             except (OSError, RuntimeError) as error:
                 self.log_error("Video generation failed for %s: %s", camera.name, error)
-                self.json_response({"error": "视频生成失败，请检查 FFmpeg 和 JPEG 文件"},
+                self.json_response({"error": "视频生成失败，请检查 FFmpeg 和相机文件"},
                                    HTTPStatus.SERVICE_UNAVAILABLE)
                 return
             self.file_response(video, "video/mp4", allow_range=True)
 
     def json_response(self, payload, status=HTTPStatus.OK):
         result = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        self.bytes_response(result, "application/json; charset=utf-8", status)
+
+    def bytes_response(self, result, mime, status):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(result)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -443,7 +457,7 @@ def main():
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--source", action="append", metavar="[NAME=]PATH",
                         help="数据文件或目录，可重复指定。也可启动后在页面中打开目录")
-    parser.add_argument("--format", choices=ADAPTERS, default="custom01", help="源数据格式")
+    parser.add_argument("--format", choices=("auto", *ADAPTERS), default="auto", help="源数据格式，默认自动识别")
     parser.add_argument("--port", type=int, default=8765, help="HTTP 端口，默认 8765")
     cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     parser.add_argument("--cache-dir", type=Path, default=cache_root / "rsr_visualize/video",

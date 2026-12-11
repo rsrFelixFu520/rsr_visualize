@@ -1,9 +1,8 @@
 """Normalize captured datasets into the viewer's episode model."""
 
-from collections import Counter
 from codecs import utf_8_decode
 from dataclasses import dataclass
-from hashlib import sha256
+from functools import partial
 import json
 import math
 import os
@@ -17,7 +16,19 @@ from typing import Callable
 class Source:
     name: str
     path: Path
-    format: str = "custom01"
+    format: str = "auto"
+
+
+@dataclass(frozen=True)
+class VideoSegment:
+    path: Path
+    start: float
+    end: float
+    fps: float
+
+    @property
+    def frame_count(self):
+        return max(1, round((self.end - self.start) * self.fps))
 
 
 @dataclass(frozen=True)
@@ -26,6 +37,11 @@ class Camera:
     times: tuple[float, ...]
     images: tuple[Path, ...]
     missing: int
+    video: VideoSegment | None = None
+
+    @property
+    def frame_count(self):
+        return self.video.frame_count if self.video else len(self.images)
 
 
 @dataclass(frozen=True)
@@ -40,10 +56,11 @@ class Episode:
 
 
 @dataclass(frozen=True, slots=True)
-class EpisodeEntry:
+class EpisodeLocation:
+    name: str
+    identifier: str
     summary: dict
-    manifest: str
-    format: str
+    read: Callable[[dict], Episode]
 
 
 MANIFEST_ERRORS = (OSError, ValueError, RuntimeError, OverflowError)
@@ -52,7 +69,6 @@ JSON_DECODER = json.JSONDecoder()
 JSON_WHITESPACE = re.compile(r"[ \t\n\r]*")
 JSON_FIELD_SEPARATOR = re.compile(r"[ \t\n\r]*:[ \t\n\r]*")
 JSON_NEXT_FIELD = re.compile(r"[ \t\n\r]*,[ \t\n\r]*")
-LABEL_SUFFIX = re.compile(r"_(?=[-+]?\d)")
 
 
 def object_or_empty(value):
@@ -418,20 +434,10 @@ def custom01_locations(root):
         yield child.name, manifest, published
 
 
-@dataclass(frozen=True)
-class Adapter:
-    locations: Callable
-    summarize: Callable
-    read: Callable
-
-
-ADAPTERS = {"custom01": Adapter(custom01_locations, summarize_custom01, read_custom01)}
-
-
-def manifest_summary(adapter, manifest, published):
+def custom01_summary(manifest, published):
     if published:
         try:
-            return adapter.summarize(manifest)
+            return summarize_custom01(manifest)
         except FileNotFoundError:
             pass
         except MANIFEST_ERRORS as error:
@@ -439,48 +445,10 @@ def manifest_summary(adapter, manifest, published):
     return {"status": "pending", "reason": "尚未发布 data.json"}
 
 
-def read_catalog(sources):
-    source_rows = []
-    episodes = {}
-    for source in sources:
-        source_id = sha256(f"{source.format}\0{source.name}\0{source.path}".encode()).hexdigest()[:16]
-        source_row = {
-            "id": source_id, "name": source.name, "path": str(source.path), "format": source.format,
-            "count": 0, "ready": 0,
-        }
-        source_rows.append(source_row)
-        adapter = ADAPTERS[source.format]
-        try:
-            locations = list(adapter.locations(source.path))
-        except OSError as error:
-            source_row["error"] = f"无法读取数据目录（{error.strerror}）"
-            continue
-        if not locations:
-            source_row["error"] = "找不到 custom01 episode"
-            continue
-        labels = [LABEL_SUFFIX.split(name, maxsplit=1)[0] for name, _, _ in locations]
-        counts = Counter(labels)
-        scope = source.path if source.path.is_dir() else source.path.parent
-        prefix = os.path.normcase(str(scope)).rstrip(os.sep) + os.sep
-        for (name, manifest, published), label in zip(locations, labels):
-            if not os.path.normcase(manifest).startswith(prefix):
-                continue
-            episode_id = sha256(f"{source_id}\0{manifest}".encode()).hexdigest()[:20]
-            summary = {
-                "id": episode_id,
-                "name": name,
-                "label": label if counts[label] == 1 else name,
-                "source": source_id,
-                "order": len(episodes),
-                **manifest_summary(adapter, manifest, published),
-            }
-            if episode_id in episodes:
-                summary["order"] = episodes[episode_id].summary["order"]
-                source_row["ready"] -= episodes[episode_id].summary["status"] == "ready"
-            else:
-                source_row["count"] += 1
-            episodes[episode_id] = EpisodeEntry(summary, manifest, source.format)
-            source_row["ready"] += summary["status"] == "ready"
-        if not source_row["count"]:
-            source_row["error"] = "找不到数据源范围内的 custom01 episode"
-    return source_rows, episodes
+def scan_custom01(root):
+    scope = root if root.is_dir() else root.parent
+    prefix = os.path.normcase(str(scope)).rstrip(os.sep) + os.sep
+    for name, manifest, published in custom01_locations(root):
+        if os.path.normcase(manifest).startswith(prefix):
+            yield EpisodeLocation(name, manifest, custom01_summary(manifest, published),
+                                  partial(read_custom01, manifest))

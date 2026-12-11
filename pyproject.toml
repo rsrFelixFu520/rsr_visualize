@@ -8,6 +8,7 @@ dynamic = ["version"]
 description = "Local viewer for embodied simulation data"
 readme = "README.md"
 requires-python = ">=3.10"
+dependencies = ["pyarrow>=20"]
 
 [project.scripts]
 rsr-visualize = "rsr_visualize.server:main"

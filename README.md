@@ -1,6 +1,6 @@
 # RSR Visualize
 
-RSR Visualize 是具身仿真采集数据的本地浏览器，可读取 `rsr_piperx` 导出的 `custom01`。「展示」页提供多相机回放和多条 Episode 的逐关节轨迹叠加。「统计」页显示当前加载数据的采集变量分布。
+RSR Visualize 是具身数据的本地浏览器，支持 `custom01` 和带 MP4 相机视频的 LeRobot v3.0 数据集。「展示」页提供多相机回放和多条 Episode 的逐关节轨迹叠加。「统计」页显示 `custom01` 数据的采集变量分布。
 
 ## 安装发布版
 
@@ -20,17 +20,26 @@ cd rsr-visualize-0.2.1-linux-x86_64
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install --no-index ./rsr_visualize-0.2.1-py3-none-any.whl
+.venv/bin/pip install ./rsr_visualize-0.2.1-py3-none-any.whl
 .venv/bin/rsr-visualize
 ```
 
 ## 从源码运行
 
-在项目根目录用 Python 3.10 或更新版本启动，并准备与发布版相同的 FFmpeg 和浏览器环境。
+在项目根目录用 Python 3.10 或更新版本安装项目及其 PyArrow 依赖，并准备与发布版相同的 FFmpeg 和浏览器环境。
 
 ```bash
 ffmpeg -hide_banner -encoders | grep libx264
-python3 -m rsr_visualize
+python3 -m venv .venv
+.venv/bin/pip install -e .
+.venv/bin/python -m rsr_visualize
+```
+
+系统缺少 `ensurepip` 时，可以用已安装的 `uv` 创建环境和安装依赖，再用 `.venv/bin/python` 启动。
+
+```bash
+uv venv --allow-existing .venv
+uv pip install --python .venv/bin/python -e .
 ```
 
 源码工作树旁若有 `rsr_piperx/outputs/batch_grasp_bottle_product_v004/alsp_num200`，启动时会自动加载该批次；该目录缺失时使用旧批次 `rsr_piperx/outputs/batch_grasp_bottle_product/alsp_num10`。也可以从界面选择其他目录。
@@ -61,8 +70,8 @@ sha256sum -c SHA256SUMS
 1. 打开目录后默认显示第一条可用 Episode。用左侧复选框可选择单条，也可点「全选本页」或「全选全部」。全选全部覆盖所有数据源和页面。轨迹同时绘制最多 40 条，优先显示当前回放和本页所选 Episode。点击图例上的 × 可取消选择对应 Episode。
 2. 在「相机回放」右侧的下拉框里切换已勾选的 Episode。点击左侧未勾选的 Episode 名称会替换当前回放的那条，其他已勾选的 Episode 继续参与对比。切换时沿用相同的相对时间，较短的 Episode 显示最后一帧。取消勾选当前回放的 Episode 后，会切到仍勾选的第一条。
 3. 首次打开页面默认显示状态位置，以实线绘制。可用「关节轨迹」右侧的复选框显示状态速度（虚线）和指令位置（点线），浏览器会记住选择。位置和速度同时显示时，左轴为位置，右轴为速度。横轴以每条 Episode 的首帧为 0 秒。拖动图中游标可暂停并将相机画面定位到最近的采样时间。暂停时也可以直接移动光标定位。
-4. 点击播放，或使用进度条和上一帧、下一帧按钮。页面焦点在控件外时，可以用空格播放或暂停，用左右方向键逐帧。暂停和拖动时显示原始 JPEG。播放使用自动生成的 MP4，如果某路视频无法启动，仍会随回放更新该相机的 JPEG。变速对所有相机同时生效。
-5. 批次采集中可以点击「刷新数据」重新扫描。没有发布 `data.json` 的候选样本显示「待发布」，无效清单显示「读取失败」，鼠标悬停可查看原因。
+4. 点击播放，或使用进度条和上一帧、下一帧按钮。页面焦点在控件外时，可以用空格播放或暂停，用左右方向键逐帧。暂停和拖动时显示采样帧。播放使用自动生成的 MP4，如果某路视频无法启动，仍会随回放更新该相机的画面。变速对所有相机同时生效。
+5. 批次采集中可以点击「刷新数据」重新扫描。尚未发布 `data.json` 的 `custom01` 样本显示「待发布」，无效 Episode 显示「读取失败」，鼠标悬停可查看原因。
 
 ### 统计
 
@@ -96,7 +105,7 @@ python3 -m rsr_visualize \
 
 左栏按数据源分组。勾选不同组的 episode，即可叠加。系统按臂组、关节名和位置单位匹配曲线，对应的速度单位使用单独的纵轴。位置单位不同的通道分图展示。
 
-数据源可以是包含 episode 子目录的批次根目录、单条 episode 目录、内部的 `data/` 目录，或单个 `data.json`。当前批次采用以下布局。
+`custom01` 数据源可以是包含 episode 子目录的批次根目录、单条 episode 目录、内部的 `data/` 目录，或单个 `data.json`。当前批次采用以下布局。
 
 ```text
 batch/
@@ -110,6 +119,19 @@ batch/
 
 目录扫描识别根目录或其直接子目录中的 `data.json` 和 `data/data.json`。相机图片按 JSON 中的相对路径读取，应位于数据清单目录内。应用只读取采集目录。视频代理默认写入 `~/.cache/rsr_visualize/video/`，也可通过 `--cache-dir` 指定。已生成的代理可重用，缓存可以在服务停止后清理。
 
+## 打开 LeRobot v3.0
+
+在「切换目录」中选择包含 `meta/info.json` 的数据集根目录，也可以从命令行指定。
+
+```bash
+.venv/bin/python -m rsr_visualize \
+  --source ../rsr_piperx/assets/rsr_piperx/raw/pick_bottle_fast_60hz_320_240
+```
+
+目录选择器和 `--source` 默认自动识别格式。可重复传入 `--source`，同时比较 LeRobot 与 `custom01` 数据。也可用 `--format lerobot` 或 `--format custom01` 为所有数据源指定同一种格式。
+
+应用从 `meta/episodes/` 读取任务和 Episode 索引，打开 Episode 时再读取 `data/` 里的 Parquet 帧记录。轨迹使用 `observation.state`、`observation.velocity`（也接受 `observation.joint_velocity`）和 `action`。PiPER X 的关节位置按 rad、速度按 rad/s、夹爪位置按归一化开度显示。每路相机使用该 Episode 的分片编号和时间范围，在暂停时提取对应帧，播放时生成并缓存该段的 MP4。
+
 ## custom01 的时间与信号
 
 - `info.fps` 声明采集帧率，`data[].idx` 是严格递增的非负整数。`info.states` 和 `info.actions` 中的关节 `keys` 决定各向量分量的名字。
@@ -120,6 +142,6 @@ batch/
 
 ## 扩展格式
 
-`rsr_visualize/datasets.py` 内的 `ADAPTERS` 注册格式。接入新格式时实现数据源发现、清单摘要和 Episode 详情读取，输出统一的时间轴、关节信号、相机和任务信息。当前命令行可通过 `--format custom01` 显式选择适配器，唯一内置格式为 `custom01`。相机适配目前使用 JPEG 帧，后续支持原生视频文件时可扩展播放路由。
+`rsr_visualize/catalog.py` 内的 `ADAPTERS` 注册格式。接入新格式时实现数据源发现、清单摘要和 Episode 详情读取，输出统一的时间轴、关节信号、相机和任务信息。相机可提供 JPEG 帧序列或原始视频的时间段。
 
 交互参考 LeRobot Dataset Visualizer 的 episode 列表、多相机回放与状态轨迹并排浏览。[LeRobot 数据工具文档](https://huggingface.co/docs/lerobot/en/using_dataset_tools)

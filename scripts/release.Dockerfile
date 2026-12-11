@@ -5,7 +5,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN python -m pip install --no-cache-dir \
-    build==1.3.0 setuptools==80.9.0 wheel==0.45.1 pyinstaller==6.16.0
+    build==1.3.0 setuptools==80.9.0 wheel==0.45.1 pyinstaller==6.16.0 pyarrow==26.0.1
 
 WORKDIR /build
 COPY pyproject.toml README.md ./
@@ -28,6 +28,8 @@ RUN set -eu; \
     cp /usr/local/lib/python3.11/LICENSE.txt "$notices/CPython.txt"; \
     pyinstaller_license=$(find /usr/local/lib -ipath '*/pyinstaller-*.dist-info/licenses/copying.txt' -print -quit); \
     cp "$pyinstaller_license" "$notices/PyInstaller.txt"; \
+    cp /usr/local/lib/python3.11/site-packages/pyarrow-*.dist-info/licenses/LICENSE.txt "$notices/PyArrow.txt"; \
+    cp /usr/local/lib/python3.11/site-packages/pyarrow-*.dist-info/licenses/NOTICE.txt "$notices/PyArrow-NOTICE.txt"; \
     for library in /bundle/"$release"/_internal/lib*.so*; do \
         owners=$(dpkg-query -S "*/$(basename "$library")" 2>/dev/null || true); \
         for package in $(printf '%s\n' "$owners" | cut -d: -f1 | sort -u); do \
